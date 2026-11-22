@@ -8,6 +8,8 @@ const errno = linux.errno;
 const builtin = @import("builtin");
 const Clock = std.Io.Clock;
 const iovec = std.posix.iovec;
+const log = std.log.scoped(.syscall);
+const iovec_const = std.posix.iovec_const;
 
 pub fn errnoBug(syscall_name: []const u8, e: linux.E) noreturn {
     debug.panic("bug: unexpected error on {s} call: {t}\n", .{ syscall_name, e });
@@ -101,7 +103,6 @@ pub const PollError = error{
     Unexpected,
 };
 
-// Returns PollError instead of syscall usize.
 pub fn poll(
     io: Io,
     fds: []linux.pollfd,
@@ -222,7 +223,16 @@ pub fn recv(fd: i32, buf: []u8, unexpected: ?*linux.E) RecvError!usize {
     }
 }
 
-pub const SendAllError = error{Timeout} || SendError;
+pub const SendAllError = error{
+    Timeout,
+    Badf,
+    ConnectionReset,
+    Pipe,
+    OutOfMemory,
+    NotConnected,
+    NotSock,
+    Unexpected,
+};
 
 /// Send a messages through a connection oriented socket writing and waiting no longer than deadline
 /// when it would block.
@@ -235,7 +245,10 @@ pub fn sendAllPoll(
 ) SendAllError!void {
     var i: usize = 0;
 
-    i += try sendRetry(fd, buf, unexpected);
+    i += sendRetry(fd, buf, unexpected) catch |err| switch (err) {
+        error.WouldBlock => 0,
+        else => |e| return e,
+    };
     if (i == buf.len) {
         return;
     }
@@ -248,7 +261,10 @@ pub fn sendAllPoll(
             else => |e| zerrnoBug("poll", e),
         };
 
-        i += try sendRetry(fd, buf[i..], unexpected);
+        i += sendRetry(fd, buf[i..], unexpected) catch |err| switch (err) {
+            error.WouldBlock => 0,
+            else => |e| return e,
+        };
     }
 }
 
@@ -260,6 +276,7 @@ pub const SendError = error{
     NotConnected,
     NotSock,
     Unexpected,
+    WouldBlock,
 };
 
 /// Send to a socket while performing inner retry on EINTR.
@@ -275,6 +292,7 @@ pub fn sendRetry(fd: i32, buf: []const u8, unexpected: ?*linux.E) !usize {
             .NOTCONN => SendError.NotConnected,
             .NOTSOCK => SendError.NotSock,
             .PIPE => SendError.Pipe,
+            .AGAIN => SendError.WouldBlock,
             .ACCES,
             .ALREADY,
             .DESTADDRREQ,
@@ -287,7 +305,70 @@ pub fn sendRetry(fd: i32, buf: []const u8, unexpected: ?*linux.E) !usize {
     }
 }
 
+pub fn sendvAllPoll(fd: i32, io: Io, iovs: []iovec_const, deadline: Clock.Timestamp) SendAllError!void {
+    var poll_fd = pollfd(fd, linux.POLL.IN);
+    var i: usize = 0;
+
+    while (true) {
+        var n = sendvRetry(fd, iovs) catch |err| switch (err) {
+            error.WouldBlock => 0,
+            else => |e| return e,
+        };
+
+        for (iovs[i..]) |*iov| {
+            if (n == 0) break;
+            const len = @min(iov.len, n);
+            n -= len;
+            iov.base += len;
+            iov.len -= len;
+            i += @intFromBool(iov.len == 0);
+        }
+
+        if (i == iovs.len) {
+            return;
+        }
+
+        _ = poll(io, @as(*[1]linux.pollfd, &poll_fd), deadline, null) catch |err| switch (err) {
+            error.TooManyPollFds => |e| zerrnoBug("poll", e),
+            else => |e| return e,
+        };
+    }
+}
+
+pub fn sendvRetry(fd: i32, iovs: []iovec_const) SendError!usize {
+    while (true) {
+        const writev_rc = linux.writev(fd, iovs.ptr, iovs.len);
+        return switch (errno(writev_rc)) {
+            .SUCCESS => writev_rc,
+            .INTR => continue,
+            .BADF => SendError.Badf,
+            .AGAIN => SendError.WouldBlock,
+            .CONNRESET => SendError.ConnectionReset,
+            .NOMEM => SendError.OutOfMemory,
+            .NOTCONN => SendError.NotConnected,
+            .NOTSOCK => SendError.NotSock,
+            .PIPE => SendError.Pipe,
+            .ACCES,
+            .ALREADY,
+            .DESTADDRREQ,
+            .ISCONN,
+            .MSGSIZE,
+            .OPNOTSUPP,
+            => |e| errnoBug("writev", e),
+            else => |e| {
+                log.err("writev: unexpected error {t}", .{e});
+                return SendError.Unexpected;
+            },
+        };
+    }
+}
+
 pub fn iovecFromSlice(iov: *iovec, slice: []u8) void {
+    iov.base = slice.ptr;
+    iov.len = slice.len;
+}
+
+pub fn iovec_constFromSlice(iov: *iovec_const, slice: []const u8) void {
     iov.base = slice.ptr;
     iov.len = slice.len;
 }

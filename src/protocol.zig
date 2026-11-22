@@ -16,6 +16,10 @@ const assert = debug.assert;
 const Random = std.Random;
 const Io = std.Io;
 const Clock = Io.Clock;
+const iovec = std.posix.iovec;
+const iovec_const = std.posix.iovec_const;
+
+const syscall = @import("syscall.zig");
 
 pub const max_key_size = 64 * 1024;
 pub const max_value_size = 16 * 1024 * 1024;
@@ -146,6 +150,8 @@ pub const request = struct {
 };
 
 pub const response = struct {
+    pub const frame_size: usize = 5;
+
     pub const not_found = &[_]u8{ @intFromEnum(Code.NotFound), 0, 0, 0, 0 };
     pub const invalid = &[_]u8{ @intFromEnum(Code.Invalid), 0, 0, 0, 0 };
     pub const timeout = &[_]u8{ @intFromEnum(Code.Timeout), 0, 0, 0, 0 };
@@ -178,18 +184,35 @@ pub const response = struct {
         var msg = try allocator.alloc(u8, response_size);
         errdefer allocator.free(msg);
 
-        msg[0] = @intFromEnum(code);
-
-        const value_len: u32 = @intCast(v.len);
-        mem.writeInt(u32, msg[1..5], value_len, .big);
-
+        encodeFrame(msg[0..frame_size], code, @intCast(v.len));
         @memcpy(msg[5..], v);
 
         return msg;
     }
 
-    pub fn value(allocator: Allocator, v: []const u8) error{OutOfMemory}![]u8 {
+    pub fn encodeFrame(frame: *[frame_size]u8, code: Code, value_len: u32) void {
+        frame[0] = @intFromEnum(code);
+        mem.writeInt(u32, frame[1..], value_len, .big);
+    }
+
+    pub fn valueAllocating(allocator: Allocator, v: []const u8) error{OutOfMemory}![]u8 {
         return encode(allocator, .Ok, v);
+    }
+
+    pub fn valueV(
+        iov_buffer: *[2]iovec_const,
+        emptyFrame: *[frame_size]u8,
+        v: []const u8,
+    ) []iovec_const {
+        encodeFrame(emptyFrame, .Ok, @intCast(v.len));
+        syscall.iovec_constFromSlice(&iov_buffer[0], emptyFrame);
+        syscall.iovec_constFromSlice(&iov_buffer[1], v);
+        return iov_buffer;
+    }
+
+    pub fn iov(iov_buffer: *[1]iovec_const, resp: []const u8) []iovec_const {
+        syscall.iovec_constFromSlice(&iov_buffer[0], resp);
+        return iov_buffer;
     }
 
     pub const KeyError = error{ KeyTooLarge, EmptyKey };

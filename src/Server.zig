@@ -16,6 +16,7 @@ const BufMap = std.BufMap;
 const iovec = std.posix.iovec;
 const ArrayList = std.ArrayList;
 const builtin = @import("builtin");
+const iovec_const = std.posix.iovec_const;
 
 const protocol = @import("protocol.zig");
 const response = protocol.response;
@@ -815,7 +816,14 @@ fn handleConnection(self: *Self, conn: *Listener.Connection) error{Stop}!void {
 }
 
 fn handleRequest(self: *Self, conn: *Listener.Connection) error{Stop}!bool {
-    const resp, const free = self.handleRequestBeforeWrite(conn) catch |err| switch (err) {
+    var frame_buf: [response.frame_size]u8 = undefined;
+    var iovec_buf: [2]iovec_const = undefined;
+
+    const resp = self.handleRequestBeforeWrite(
+        conn,
+        &frame_buf,
+        &iovec_buf,
+    ) catch |err| switch (err) {
         error.Stop => |e| return e,
         error.Finished => return false,
         error.ConnectionUnusable => {
@@ -833,9 +841,8 @@ fn handleRequest(self: *Self, conn: *Listener.Connection) error{Stop}!bool {
             return false;
         },
     };
-    defer if (free) self.allocator.free(resp);
 
-    self.writeAll(conn, resp) catch |err| switch (err) {
+    self.writevAll(conn, resp) catch |err| switch (err) {
         error.ConnectionUnusable => {
             log.info("connection: unusable", .{});
             return false;
@@ -861,25 +868,31 @@ const BeforeWriteError = error{
 fn handleRequestBeforeWrite(
     self: *Self,
     conn: *Listener.Connection,
-) BeforeWriteError!struct { []const u8, bool } {
+    frame_buf: *[response.frame_size]u8,
+    iovec_buf: *[2]iovec_const,
+) BeforeWriteError![]iovec_const {
     const req = try self.readRequest(conn);
 
-    return self.handler(req) catch |e| {
+    return self.handler(frame_buf, iovec_buf, req) catch |e| {
         log.warn("request handler: {t}", .{e});
         return error.SystemResources;
     };
 }
 
-fn handler(self: *Self, req: Request) error{OutOfMemory}!struct { []const u8, bool } {
+fn handler(
+    self: *Self,
+    frame_buf: *[response.frame_size]u8,
+    iovec_buf: *[2]iovec_const,
+    req: Request,
+) error{OutOfMemory}![]iovec_const {
     switch (req.op) {
         .get => {
             defer self.allocator.free(req.key);
 
             if (self.map.get(req.key)) |v| {
-                const msg = try response.value(self.allocator, v);
-                return .{ msg, true };
+                return response.valueV(iovec_buf, frame_buf, v);
             } else {
-                return .{ response.not_found, false };
+                return response.iov(iovec_buf[0..1], response.not_found);
             }
         },
         .del => {
@@ -888,14 +901,14 @@ fn handler(self: *Self, req: Request) error{OutOfMemory}!struct { []const u8, bo
             if (self.map.hash_map.fetchRemove(req.key)) |kv| {
                 self.map.hash_map.allocator.free(kv.key);
                 self.map.hash_map.allocator.free(kv.value);
-                return .{ response.ok, false };
+                return response.iov(iovec_buf[0..1], response.ok);
             } else {
-                return .{ response.not_found, false };
+                return response.iov(iovec_buf[0..1], response.not_found);
             }
         },
         .set => {
             if (self.map.putMove(req.key, req.value.?)) |_| {
-                return .{ response.ok, false };
+                return response.iov(iovec_buf[0..1], response.ok);
             } else |e| {
                 self.allocator.free(req.key);
                 self.allocator.free(req.value.?);
@@ -1070,6 +1083,26 @@ fn drain(self: *Self, conn: *Listener.Connection) void {
     }
 }
 
+fn writevAll(
+    self: *Self,
+    conn: *Listener.Connection,
+    iovs: []iovec_const,
+) WriteError!void {
+    const deadline = self.makeDeadline(self.write_timeout);
+    syscall.sendvAllPoll(conn.sock_fd, self.io, iovs, deadline) catch |err| switch (err) {
+        error.Timeout => |e| return e,
+        error.Unexpected => {
+            log.err("write response: unexpected error", .{});
+            return error.ConnectionUnusable;
+        },
+        error.NotSock, error.Badf => |e| syscall.zerrnoBug("send | poll", e),
+        else => |e| {
+            log.info("writev response: {t}", .{e});
+            return error.ConnectionUnusable;
+        },
+    };
+}
+
 fn writeAll(
     self: *Self,
     conn: *Listener.Connection,
@@ -1093,12 +1126,12 @@ fn writeAllPoll(
         null,
     ) catch |err| switch (err) {
         error.Timeout => |e| return e,
-        error.Unexpected => |e| {
-            log.err("write polling: unexpected error {t}", .{e});
+        error.Unexpected => {
+            log.err("write response: unexpected error", .{});
             return error.ConnectionUnusable;
         },
         error.ConnectionReset, error.OutOfMemory => |e| {
-            log.warn("write polling: {t}", .{e});
+            log.warn("write response: {t}", .{e});
             return error.ConnectionUnusable;
         },
         else => |e| syscall.zerrnoBug("send | poll", e),
