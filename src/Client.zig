@@ -310,14 +310,10 @@ fn connect(self: *Self, req: *Request) ConnectError!void {
         else => |e| return handleConnectErrno(req, e),
     }
 
-    var unexpected: linux.E = undefined;
     var pollfds = [_]linux.pollfd{syscall.pollfd(self.sock_fd, linux.POLL.OUT)};
-    _ = syscall.poll(self.io, &pollfds, req.deadline, &unexpected) catch |e| switch (e) {
+    _ = syscall.pollRetry(self.io, &pollfds, req.deadline) catch |e| switch (e) {
         error.TooManyPollFds => syscall.zerrnoBug("poll", e),
-        error.Unexpected => {
-            req.log_err(unexpected);
-            return error.Unexpected;
-        },
+        error.Unexpected => |e| return e,
         else => |e2| {
             req.log_err(e2);
             switch (e2) {
@@ -447,18 +443,13 @@ fn writevAll(self: *Self, data: *[3][]const u8, req: *Request) WriteError!void {
 
         try req.check_deadline(self.io);
 
-        var unexpected: linux.E = undefined;
-        _ = syscall.poll(
+        _ = syscall.pollRetry(
             self.io,
             @as(*[1]linux.pollfd, &fds),
             req.deadline,
-            &unexpected,
         ) catch |err| switch (err) {
             error.TooManyPollFds => |e| syscall.zerrnoBug("poll", e),
-            error.Unexpected => {
-                req.log_err(unexpected);
-                return error.Unexpected;
-            },
+            error.Unexpected => |e| return e,
             else => |e| {
                 req.log_err(e);
                 switch (e) {
@@ -517,20 +508,14 @@ fn badResponse(req: *Request) error{ConnectionError} {
 }
 
 fn doRequestReadResponseRecvAll(self: Self, req: *Request, buf: []u8) !void {
-    var unexpected: linux.E = undefined;
-    syscall.recvAll(
+    syscall.recvAllPoll(
+        self.io,
         self.sock_fd,
         buf,
         req.deadline,
-        self.io,
-        null,
-        &unexpected,
     ) catch |err| switch (err) {
         error.Badf => syscall.zerrnoBug("read", err),
-        error.Unexpected => {
-            req.log_err(unexpected);
-            return error.Unexpected;
-        },
+        error.Unexpected => |e| return e,
         else => |e| {
             req.log_err(e);
             return error.ConnectionError;

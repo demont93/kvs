@@ -11,21 +11,6 @@ const iovec = std.posix.iovec;
 const log = std.log.scoped(.syscall);
 const iovec_const = std.posix.iovec_const;
 
-pub fn errnoBug(syscall_name: []const u8, e: linux.E) noreturn {
-    debug.panic("bug: unexpected error on {s} call: {t}\n", .{ syscall_name, e });
-}
-
-pub fn zerrnoBug(syscall_name: []const u8, e: anyerror) noreturn {
-    debug.panic("bug: unexpected error on {s} call: {t}\n", .{ syscall_name, e });
-}
-
-pub fn recordUnexpectedErrno(unexpected: ?*linux.E, e: linux.E) error{Unexpected} {
-    if (unexpected) |u| {
-        u.* = e;
-    }
-    return error.Unexpected;
-}
-
 pub const SockBlock = enum {
     Blocking,
     NonBlocking,
@@ -103,25 +88,23 @@ pub const PollError = error{
     Unexpected,
 };
 
-pub fn poll(
+pub fn pollRetry(
     io: Io,
     fds: []linux.pollfd,
     deadline: Clock.Timestamp,
-    unexpected: ?*linux.E,
 ) PollError!usize {
     while (true) {
-        return pollintr(io, fds, deadline, unexpected) catch |err| switch (err) {
+        return poll(io, fds, deadline) catch |err| switch (err) {
             error.Intr => continue,
             else => |e| e,
         };
     }
 }
 
-pub fn pollintr(
+pub fn poll(
     io: Io,
     fds: []linux.pollfd,
     deadline: Clock.Timestamp,
-    unexpected: ?*linux.E,
 ) (error{Intr} || PollError)!usize {
     const timeout = timeoutRemainingMs(io, deadline) orelse return error.Timeout;
     const poll_rc = linux.poll(fds.ptr, fds.len, timeout);
@@ -130,7 +113,10 @@ pub fn pollintr(
         .INTR => error.Intr,
         .INVAL => error.TooManyPollFds,
         .FAULT => |e| errnoBug("poll", e),
-        else => |e| recordUnexpectedErrno(unexpected, e),
+        else => |e| {
+            logUnexpectedErr("poll", e);
+            return error.Unexpected;
+        },
     };
 }
 
@@ -153,44 +139,32 @@ pub const RecvAllError = error{
     OutOfMemory,
 };
 
-pub fn recvAll(
+pub fn recvAllPoll(
+    io: Io,
     fd: i32,
     buf: []u8,
     deadline: Clock.Timestamp,
-    io: Io,
-    count: ?*usize,
-    unexpected: ?*linux.E,
 ) RecvAllError!void {
     var i: usize = 0;
-
-    defer {
-        if (count) |c| {
-            c.* = i;
-        }
-    }
-
-    if (Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) {
-        return error.Timeout;
-    }
-    i += recv(fd, buf, unexpected) catch |e| switch (e) {
-        error.Again => 0,
-        error.Eof => return error.UnexpectedEof,
-        else => |e2| return e2,
-    };
-
     var fds = pollfd(fd, linux.POLL.IN);
 
-    while (i < buf.len) {
-        if (Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) {
-            return error.Timeout;
-        }
-        _ = poll(io, @as(*[1]linux.pollfd, &fds), deadline, unexpected) catch |e| switch (e) {
-            error.TooManyPollFds => unreachable,
-            else => |e| return e,
-        };
-        i += recv(fd, buf[i..], unexpected) catch |e| switch (e) {
+    while (true) {
+        i += recvRetry(fd, buf[i..]) catch |e| switch (e) {
             error.Again => 0,
             error.Eof => return error.UnexpectedEof,
+            else => |e| return e,
+        };
+
+        if (i == buf.len) {
+            return;
+        }
+
+        if (deadline.compare(.lte, .now(io, .awake))) {
+            return error.Timeout;
+        }
+
+        _ = pollRetry(io, @as(*[1]linux.pollfd, &fds), deadline) catch |e| switch (e) {
+            error.TooManyPollFds => unreachable,
             else => |e| return e,
         };
     }
@@ -206,7 +180,7 @@ pub const RecvError = error{
     OutOfMemory,
 };
 
-pub fn recv(fd: i32, buf: []u8, unexpected: ?*linux.E) RecvError!usize {
+pub fn recvRetry(fd: i32, buf: []u8) RecvError!usize {
     while (true) {
         const read_rc = linux.read(fd, buf.ptr, buf.len);
         return switch (errno(read_rc)) {
@@ -218,7 +192,10 @@ pub fn recv(fd: i32, buf: []u8, unexpected: ?*linux.E) RecvError!usize {
             .CONNRESET => error.ConnectionReset,
             .NOMEM => error.OutOfMemory,
             .FAULT, .NOTCONN, .NOTSOCK => |e| errnoBug("read", e),
-            else => |e| recordUnexpectedErrno(unexpected, e),
+            else => |e| {
+                logUnexpectedErr("read", e);
+                return error.Unexpected;
+            },
         };
     }
 }
@@ -234,36 +211,34 @@ pub const SendAllError = error{
     Unexpected,
 };
 
-/// Send a messages through a connection oriented socket writing and waiting no longer than deadline
+/// Send a message through a connection oriented socket writing and waiting no longer than deadline
 /// when it would block.
 pub fn sendAllPoll(
     fd: i32,
     buf: []const u8,
     deadline: Io.Clock.Timestamp,
     io: Io,
-    unexpected: ?*linux.E,
 ) SendAllError!void {
     var i: usize = 0;
-
-    i += sendRetry(fd, buf, unexpected) catch |err| switch (err) {
-        error.WouldBlock => 0,
-        else => |e| return e,
-    };
-    if (i == buf.len) {
-        return;
-    }
-
     var pfd = pollfd(fd, linux.POLL.OUT);
 
-    while (i < buf.len) {
-        _ = poll(io, @as(*[1]linux.pollfd, &pfd), deadline, unexpected) catch |e| switch (e) {
-            error.OutOfMemory, error.Timeout, error.Unexpected => |e| return e,
-            else => |e| zerrnoBug("poll", e),
-        };
-
-        i += sendRetry(fd, buf[i..], unexpected) catch |err| switch (err) {
+    while (true) {
+        i += sendRetry(fd, buf[i..]) catch |err| switch (err) {
             error.WouldBlock => 0,
             else => |e| return e,
+        };
+
+        if (i == buf.len) {
+            return;
+        }
+
+        if (deadline.compare(.lte, .now(io, .awake))) {
+            return error.Timeout;
+        }
+
+        _ = pollRetry(io, @as(*[1]linux.pollfd, &pfd), deadline) catch |e| switch (e) {
+            error.OutOfMemory, error.Timeout, error.Unexpected => |e| return e,
+            else => |e| zerrnoBug("poll", e),
         };
     }
 }
@@ -273,14 +248,13 @@ pub const SendError = error{
     ConnectionReset,
     Pipe,
     OutOfMemory,
-    NotConnected,
     NotSock,
     Unexpected,
     WouldBlock,
 };
 
 /// Send to a socket while performing inner retry on EINTR.
-pub fn sendRetry(fd: i32, buf: []const u8, unexpected: ?*linux.E) !usize {
+pub fn sendRetry(fd: i32, buf: []const u8) SendError!usize {
     while (true) {
         const write_rc = linux.write(fd, buf.ptr, buf.len);
         return switch (errno(write_rc)) {
@@ -289,9 +263,8 @@ pub fn sendRetry(fd: i32, buf: []const u8, unexpected: ?*linux.E) !usize {
             .BADF => SendError.Badf,
             .CONNRESET => SendError.ConnectionReset,
             .NOMEM => SendError.OutOfMemory,
-            .NOTCONN => SendError.NotConnected,
             .NOTSOCK => SendError.NotSock,
-            .PIPE => SendError.Pipe,
+            .NOTCONN, .PIPE => SendError.Pipe,
             .AGAIN => SendError.WouldBlock,
             .ACCES,
             .ALREADY,
@@ -300,7 +273,10 @@ pub fn sendRetry(fd: i32, buf: []const u8, unexpected: ?*linux.E) !usize {
             .MSGSIZE,
             .OPNOTSUPP,
             => |e| errnoBug("write", e),
-            else => |e| recordUnexpectedErrno(unexpected, e),
+            else => |e| {
+                logUnexpectedErr("write", e);
+                return error.Unexpected;
+            },
         };
     }
 }
@@ -328,7 +304,7 @@ pub fn sendvAllPoll(fd: i32, io: Io, iovs: []iovec_const, deadline: Clock.Timest
             return;
         }
 
-        _ = poll(io, @as(*[1]linux.pollfd, &poll_fd), deadline, null) catch |err| switch (err) {
+        _ = pollRetry(io, @as(*[1]linux.pollfd, &poll_fd), deadline) catch |err| switch (err) {
             error.TooManyPollFds => |e| zerrnoBug("poll", e),
             else => |e| return e,
         };
@@ -345,9 +321,8 @@ pub fn sendvRetry(fd: i32, iovs: []iovec_const) SendError!usize {
             .AGAIN => SendError.WouldBlock,
             .CONNRESET => SendError.ConnectionReset,
             .NOMEM => SendError.OutOfMemory,
-            .NOTCONN => SendError.NotConnected,
             .NOTSOCK => SendError.NotSock,
-            .PIPE => SendError.Pipe,
+            .NOTCONN, .PIPE => SendError.Pipe,
             .ACCES,
             .ALREADY,
             .DESTADDRREQ,
@@ -361,6 +336,18 @@ pub fn sendvRetry(fd: i32, iovs: []iovec_const) SendError!usize {
             },
         };
     }
+}
+
+pub fn errnoBug(syscall_name: []const u8, e: linux.E) noreturn {
+    debug.panic("bug: unexpected error on {s} call: {t}\n", .{ syscall_name, e });
+}
+
+pub fn zerrnoBug(syscall_name: []const u8, e: anyerror) noreturn {
+    debug.panic("bug: unexpected error on {s} call: {t}\n", .{ syscall_name, e });
+}
+
+pub fn logUnexpectedErr(comptime syscall_name: []const u8, e: anytype) void {
+    log.err(syscall_name ++ ": unexpected error {t}", .{e});
 }
 
 pub fn iovecFromSlice(iov: *iovec, slice: []u8) void {

@@ -102,22 +102,18 @@ pub const Listener = struct {
             }
         }
 
-        pub fn write(self: *Connection, buf: []const u8, unexpected: *linux.E) RwError!usize {
-            return while (true) {
-                const write_rc = linux.write(self.sock_fd, buf.ptr, buf.len);
-                switch (linux.errno(write_rc)) {
-                    .SUCCESS => break write_rc,
-                    .INTR => continue,
-                    .CONNRESET, .PIPE => return RwError.ConnectionReset,
-                    .AGAIN => return RwError.WouldBlock,
-                    .BADF,
-                    .FAULT,
-                    .NOTSOCK,
-                    .INVAL,
-                    .NOTCONN,
-                    => |e| syscall.errnoBug("write", e),
-                    else => |e| return syscall.recordUnexpectedErrno(unexpected, e),
-                }
+        pub fn write(self: *Connection, buf: []const u8) RwError!usize {
+            return syscall.sendRetry(self.sock_fd, buf.ptr, buf.len) catch |err| switch (err) {
+                error.ConnectionReset, error.Pipe => |e| {
+                    log.info("connection write: {t}", .{e});
+                    return e;
+                },
+                error.OutOfMemory => |e| {
+                    log.warn("connection write: {t}", .{e});
+                    return e;
+                },
+                error.WouldBlock, error.Unexpected => |e| return e,
+                error.NotSock, error.Badf => |e| syscall.zerrnoBug("write", e),
             };
         }
 
@@ -1025,11 +1021,10 @@ fn readConnection(
 
         while (true) {
             if (stoppable == .stoppable and stop.load(.monotonic)) return error.Stop;
-            _ = syscall.pollintr(
+            _ = syscall.poll(
                 self.io,
                 fds,
                 deadline,
-                null,
             ) catch |err| switch (err) {
                 error.Intr => continue,
                 error.OutOfMemory, error.TooManyPollFds => |e| {
@@ -1066,11 +1061,10 @@ fn drain(self: *Self, conn: *Listener.Connection) void {
     var pollfd = syscall.pollfd(conn.sock_fd, linux.POLL.IN);
     var i: usize = 0;
     while (i < self.drain_buf.len) {
-        _ = syscall.poll(
+        _ = syscall.pollRetry(
             self.io,
             @as(*[1]linux.pollfd, &pollfd),
             deadline,
-            null,
         ) catch |e| switch (e) {
             error.Timeout, error.Unexpected => return,
             error.TooManyPollFds => syscall.zerrnoBug("poll", e),
@@ -1123,7 +1117,6 @@ fn writeAllPoll(
         buf,
         deadline,
         self.io,
-        null,
     ) catch |err| switch (err) {
         error.Timeout => |e| return e,
         error.Unexpected => {
