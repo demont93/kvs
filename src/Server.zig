@@ -56,64 +56,56 @@ pub const Listener = struct {
         };
 
         pub fn readv(self: *Connection, iovs: []iovec) RwError!usize {
-            while (true) {
-                const readv_rc = linux.readv(self.sock_fd, iovs.ptr, iovs.len);
-                switch (linux.errno(readv_rc)) {
-                    .SUCCESS => return readv_rc,
-                    .INTR => continue,
-                    .AGAIN => return RwError.WouldBlock,
-                    .BADF,
-                    .FAULT,
-                    .NOTSOCK,
-                    .INVAL,
-                    .NOTCONN,
-                    => |e| syscall.errnoBug("readv", e),
-                    .CONNRESET, .PIPE => |e| {
-                        log.warn("connection readv: {t}", .{e});
-                        return RwError.ConnectionUnusable;
-                    },
-                    else => |e| {
-                        log.err("connection readv: unexpected error {t}", .{e});
-                        return RwError.ConnectionUnusable;
-                    },
-                }
-            }
+            return syscall.recvvRetry(self.sock_fd, iovs) catch |err| switch (err) {
+                error.WouldBlock => |e| e,
+                error.ConnectionReset => |e| {
+                    log.info("connection readv: {t}", .{e});
+                    return RwError.ConnectionUnusable;
+                },
+                error.OutOfMemory => |e| {
+                    log.warn("connection readv: {t}", .{e});
+                    return RwError.ConnectionUnusable;
+                },
+                error.Unexpected => {
+                    log.err("connection readv: unexpected error", .{});
+                    return RwError.ConnectionUnusable;
+                },
+            };
         }
 
         pub fn read(self: *Connection, buf: []u8) RwError!usize {
-            while (true) {
-                const read_rc = linux.read(self.sock_fd, buf.ptr, buf.len);
-                switch (linux.errno(read_rc)) {
-                    .SUCCESS => return read_rc,
-                    .INTR => continue,
-                    .CONNRESET, .PIPE => return RwError.ConnectionUnusable,
-                    .AGAIN => return RwError.WouldBlock,
-                    .BADF,
-                    .FAULT,
-                    .NOTSOCK,
-                    .INVAL,
-                    .NOTCONN,
-                    => |e| syscall.errnoBug("read", e),
-                    else => |e| {
-                        log.err("connection read: unexpected error {t}", .{e});
-                        return RwError.ConnectionUnusable;
-                    },
-                }
-            }
+            return syscall.recvRetry(self.sock_fd, buf) catch |err| switch (err) {
+                error.WouldBlock => |e| e,
+                error.ConnectionReset => |e| {
+                    log.info("connection read: {t}", .{e});
+                    return RwError.ConnectionUnusable;
+                },
+                error.OutOfMemory => |e| {
+                    log.warn("connection read: {t}", .{e});
+                    return RwError.ConnectionUnusable;
+                },
+                error.Unexpected => {
+                    log.err("connection read: unexpected error", .{});
+                    return RwError.ConnectionUnusable;
+                },
+            };
         }
 
         pub fn write(self: *Connection, buf: []const u8) RwError!usize {
             return syscall.sendRetry(self.sock_fd, buf.ptr, buf.len) catch |err| switch (err) {
                 error.ConnectionReset, error.Pipe => |e| {
                     log.info("connection write: {t}", .{e});
-                    return e;
+                    return RwError.ConnectionUnusable;
                 },
                 error.OutOfMemory => |e| {
                     log.warn("connection write: {t}", .{e});
-                    return e;
+                    return RwError.ConnectionUnusable;
                 },
-                error.WouldBlock, error.Unexpected => |e| return e,
-                error.NotSock, error.Badf => |e| syscall.zerrnoBug("write", e),
+                error.Unexpected => {
+                    log.err("connection write: unexpected error", .{});
+                    return RwError.ConnectionUnusable;
+                },
+                error.WouldBlock => |e| return e, 
             };
         }
 
@@ -1089,7 +1081,6 @@ fn writevAll(
             log.err("write response: unexpected error", .{});
             return error.ConnectionUnusable;
         },
-        error.NotSock, error.Badf => |e| syscall.zerrnoBug("send | poll", e),
         else => |e| {
             log.info("writev response: {t}", .{e});
             return error.ConnectionUnusable;

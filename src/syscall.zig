@@ -131,8 +131,6 @@ fn timeoutRemainingMs(io: Io, deadline: Clock.Timestamp) ?i32 {
 
 pub const RecvAllError = error{
     UnexpectedEof,
-    Badf,
-    ConnectionRefused,
     ConnectionReset,
     Unexpected,
     Timeout,
@@ -149,11 +147,15 @@ pub fn recvAllPoll(
     var fds = pollfd(fd, linux.POLL.IN);
 
     while (true) {
-        i += recvRetry(fd, buf[i..]) catch |e| switch (e) {
-            error.Again => 0,
-            error.Eof => return error.UnexpectedEof,
+        const n = if (recvRetry(fd, buf[i..])) |n| switch (n) {
+            0 => return RecvAllError.UnexpectedEof,
+            else => n,
+        } else |err| switch (err) {
+            error.WouldBlock => 0,
             else => |e| return e,
         };
+
+        i += n;
 
         if (i == buf.len) {
             return;
@@ -171,12 +173,9 @@ pub fn recvAllPoll(
 }
 
 pub const RecvError = error{
-    Again,
-    Badf,
-    ConnectionRefused,
+    WouldBlock,
     ConnectionReset,
     Unexpected,
-    Eof,
     OutOfMemory,
 };
 
@@ -184,14 +183,12 @@ pub fn recvRetry(fd: i32, buf: []u8) RecvError!usize {
     while (true) {
         const read_rc = linux.read(fd, buf.ptr, buf.len);
         return switch (errno(read_rc)) {
-            .SUCCESS => if (read_rc == 0) error.Eof else read_rc,
+            .SUCCESS => read_rc,
             .INTR => continue,
-            .AGAIN => error.Again,
-            .BADF => error.Badf,
-            .CONNREFUSED => error.ConnectionRefused,
+            .AGAIN => error.WouldBlock,
             .CONNRESET => error.ConnectionReset,
             .NOMEM => error.OutOfMemory,
-            .FAULT, .NOTCONN, .NOTSOCK => |e| errnoBug("read", e),
+            .CONNREFUSED, .BADF, .FAULT, .NOTCONN, .NOTSOCK, .INVAL => |e| errnoBug("read", e),
             else => |e| {
                 logUnexpectedErr("read", e);
                 return error.Unexpected;
@@ -200,14 +197,34 @@ pub fn recvRetry(fd: i32, buf: []u8) RecvError!usize {
     }
 }
 
+pub fn recvvRetry(fd: i32, iovs: []iovec) RecvError!usize {
+    while (true) {
+        const readv_rc = linux.readv(fd, iovs.ptr, iovs.len);
+        switch (linux.errno(readv_rc)) {
+            .SUCCESS => return readv_rc,
+            .INTR => continue,
+            .AGAIN => return RecvError.WouldBlock,
+            .NOMEM => return RecvError.OutOfMemory,
+            .BADF,
+            .FAULT,
+            .NOTSOCK,
+            .INVAL,
+            .NOTCONN,
+            => |e| errnoBug("readv", e),
+            .CONNRESET => return RecvError.ConnectionReset,
+            else => |e| {
+                logUnexpectedErr("readv", e);
+                return RecvError.Unexpected;
+            },
+        }
+    }
+}
 pub const SendAllError = error{
     Timeout,
-    Badf,
     ConnectionReset,
     Pipe,
     OutOfMemory,
     NotConnected,
-    NotSock,
     Unexpected,
 };
 
@@ -244,11 +261,9 @@ pub fn sendAllPoll(
 }
 
 pub const SendError = error{
-    Badf,
     ConnectionReset,
     Pipe,
     OutOfMemory,
-    NotSock,
     Unexpected,
     WouldBlock,
 };
@@ -260,18 +275,18 @@ pub fn sendRetry(fd: i32, buf: []const u8) SendError!usize {
         return switch (errno(write_rc)) {
             .SUCCESS => write_rc,
             .INTR => continue,
-            .BADF => SendError.Badf,
             .CONNRESET => SendError.ConnectionReset,
             .NOMEM => SendError.OutOfMemory,
-            .NOTSOCK => SendError.NotSock,
             .NOTCONN, .PIPE => SendError.Pipe,
             .AGAIN => SendError.WouldBlock,
+            .NOTSOCK,
             .ACCES,
             .ALREADY,
             .DESTADDRREQ,
             .ISCONN,
             .MSGSIZE,
             .OPNOTSUPP,
+            .BADF,
             => |e| errnoBug("write", e),
             else => |e| {
                 logUnexpectedErr("write", e);
@@ -317,12 +332,12 @@ pub fn sendvRetry(fd: i32, iovs: []iovec_const) SendError!usize {
         return switch (errno(writev_rc)) {
             .SUCCESS => writev_rc,
             .INTR => continue,
-            .BADF => SendError.Badf,
             .AGAIN => SendError.WouldBlock,
             .CONNRESET => SendError.ConnectionReset,
             .NOMEM => SendError.OutOfMemory,
-            .NOTSOCK => SendError.NotSock,
             .NOTCONN, .PIPE => SendError.Pipe,
+            .NOTSOCK,
+            .BADF,
             .ACCES,
             .ALREADY,
             .DESTADDRREQ,

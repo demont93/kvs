@@ -514,7 +514,6 @@ fn doRequestReadResponseRecvAll(self: Self, req: *Request, buf: []u8) !void {
         buf,
         req.deadline,
     ) catch |err| switch (err) {
-        error.Badf => syscall.zerrnoBug("read", err),
         error.Unexpected => |e| return e,
         else => |e| {
             req.log_err(e);
