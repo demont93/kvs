@@ -108,10 +108,10 @@ const Listener = struct {
         Stop,
     };
 
-    fn accept(self: *Listener) AcceptError!Connection {
+    fn accept(self: *Listener) AcceptError!i32 {
         var peer_addr: linux.sockaddr = undefined;
         var peer_addr_len: linux.socklen_t = @sizeOf(@TypeOf(peer_addr));
-        const conn_sock_fd = while (true) {
+        while (true) {
             if (stop.load(.monotonic)) {
                 return error.Stop;
             }
@@ -154,10 +154,8 @@ const Listener = struct {
                     continue;
                 },
             };
-            break conn_sock_fd;
-        };
-
-        return Connection{ .sock_fd = conn_sock_fd };
+            return conn_sock_fd;
+        }
     }
 
     fn close(self: *Listener) void {
@@ -190,11 +188,46 @@ const Listener = struct {
 /// Expected to be initialized in non-blocking mode.
 const Connection = struct {
     sock_fd: i32 = -1,
+    drain_buf: [4096]u8,
+    tail_buf: [4096]u8,
+    response_buffers: ResponseBuffers,
+    request_buffers: RequestBuffers,
+
+    const ResponseBuffers = struct {
+        frame_buf: [protocol.response.frame_size]u8,
+        iovec_buf: [2]iovec_const,
+    };
 
     const RwError = error{
         ConnectionUnusable,
         WouldBlock,
     };
+
+    fn init(self: *Connection, fd: i32) void {
+        self.sock_fd = fd;
+        self.request_buffers.init(&self.tail_buf);
+        self.response_buffers = undefined;
+        self.drain_buf = undefined;
+        self.tail_buf = undefined;
+    }
+
+    fn writevAll(
+        self: *Connection,
+        iovs: []iovec_const,
+    ) WriteError!void {
+        const deadline = self.makeDeadline(self.write_timeout);
+        syscall.sendvAllPoll(self.sock_fd, self.io, iovs, deadline) catch |err| switch (err) {
+            error.Timeout => |e| return e,
+            error.Unexpected => {
+                log.err("write response: unexpected error", .{});
+                return error.ConnectionUnusable;
+            },
+            else => |e| {
+                log.info("writev response: {t}", .{e});
+                return error.ConnectionUnusable;
+            },
+        };
+    }
 
     fn readv(self: *Connection, iovs: []iovec) RwError!usize {
         return syscall.recvvRetry(self.sock_fd, iovs) catch |err| switch (err) {
@@ -260,7 +293,7 @@ const Connection = struct {
         }
     }
 
-    fn close(self: *Connection) void {
+    fn close(self: *Connection, allocator: Allocator) void {
         const rc = linux.close(self.sock_fd);
         switch (linux.errno(rc)) {
             .SUCCESS, .INTR => {},
@@ -268,6 +301,7 @@ const Connection = struct {
             else => |e| logErr_deprecated("closing connection", e),
         }
         self.sock_fd = -1;
+        self.request_buffers.reset(allocator);
         return;
     }
 };
@@ -384,6 +418,7 @@ const RequestBuffers = struct {
         }
         self.key = null;
         self.key_buf = null;
+
         if (self.value_buf) |vb| {
             allocator.free(vb);
         }
@@ -752,8 +787,10 @@ pub fn listenAndServe(
 }
 
 fn listenAndServeOne(self: *Self) Listener.AcceptError!void {
-    var conn = try self.listener.accept();
-    defer conn.close();
+    var conn: Connection = undefined;
+    const fd = try self.listener.accept();
+    conn.init(fd);
+    defer conn.close(self.allocator);
     try self.handleConnection(&conn);
 }
 
@@ -762,11 +799,10 @@ pub fn bind(self: *Self, addr: []const u8) Listener.BindError!void {
 }
 
 pub fn serve(self: *Self) void {
+    var conn: Connection = undefined;
+
     while (true) {
-        var conn = if (self.listener.accept()) |conn| blk: {
-            self.retry_state.resetBackoff();
-            break :blk conn;
-        } else |err| switch (err) {
+        const fd = self.listener.accept() catch |err| switch (err) {
             error.Stop => {
                 log.info("stopping the server", .{});
                 return;
@@ -781,8 +817,12 @@ pub fn serve(self: *Self) void {
             },
         };
 
+        self.retry_state.resetBackoff();
+
+        conn.init(fd);
         const result = self.handleConnection(&conn);
-        conn.close();
+        conn.close(self.allocator);
+
         result catch |e| {
             switch (e) {
                 error.Stop => {
