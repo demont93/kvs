@@ -57,8 +57,13 @@ const Listener = struct {
         AddressInUse,
     };
 
-    fn bind(self: *Listener, addr: []const u8) BindError!void {
-        const socket_rc = syscall.socket(.Blocking);
+    const Options = struct {
+        block: syscall.SockBlock,
+        reuse_port: bool,
+    };
+
+    fn bind(self: *Listener, addr: []const u8, opts: Options) BindError!void {
+        const socket_rc = syscall.socket(opts.block);
         switch (linux.errno(socket_rc)) {
             .SUCCESS => self.sock_fd = @intCast(socket_rc),
             .ACCES => return BindError.PermissionDenied,
@@ -67,17 +72,34 @@ const Listener = struct {
             else => |e| syscall.errnoBug("socket", e),
         }
 
-        const optval: c_int = 1;
-        const sso_rc = linux.setsockopt(
-            self.sock_fd,
-            linux.SOL.SOCKET,
-            linux.SO.REUSEADDR,
-            @ptrCast(&optval),
-            @sizeOf(c_int),
-        );
-        switch (linux.errno(sso_rc)) {
-            .SUCCESS => {},
-            else => |e| syscall.errnoBug("setsockopt", e),
+        {
+            const optval: c_int = 1;
+            const sso_rc = linux.setsockopt(
+                self.sock_fd,
+                linux.SOL.SOCKET,
+                linux.SO.REUSEADDR,
+                @ptrCast(&optval),
+                @sizeOf(c_int),
+            );
+            switch (linux.errno(sso_rc)) {
+                .SUCCESS => {},
+                else => |e| syscall.errnoBug("setsockopt", e),
+            }
+        }
+
+        if (opts.reuse_port) {
+            const optval: c_int = 1;
+            const sso_rc = linux.setsockopt(
+                self.sock_fd,
+                linux.SOL.SOCKET,
+                linux.SO.REUSEPORT,
+                @ptrCast(&optval),
+                @sizeOf(c_int),
+            );
+            switch (linux.errno(sso_rc)) {
+                .SUCCESS => {},
+                else => |e| syscall.errnoBug("setsockopt", e),
+            }
         }
 
         const sock_addr = syscall.parse_addr(addr) orelse return BindError.InvalidAddress;
@@ -182,6 +204,228 @@ const Listener = struct {
             .NOBUFS => return AddrError.InsufficientMemory,
             else => |e| syscall.errnoBug("getsockname", e),
         }
+    }
+};
+
+const Worker = struct {
+    allocator: Allocator,
+
+    timer_buf: []Timer,
+    timer_mappings: [2][]u32,
+
+    connections: []Connection,
+    free_slots: ArrayList(u32),
+    listener: Listener,
+    timers: TimerHeap,
+
+    stop_efd: i32,
+
+    const TimerHeap = struct {
+        data: ArrayList(Timer),
+        conn_heap_map: []u32,
+        heap_conn_map: []u32,
+
+        fn init(buf: []Timer, map_buf: *const [2][]u32) TimerHeap {
+            assert(buf.len == map_buf[0].len);
+            assert(buf.len == map_buf[1].len);
+
+            return .{
+                .data = .initBuffer(buf),
+                .conn_heap_map = map_buf[0],
+                .heap_conn_map = map_buf[1],
+            };
+        }
+
+        fn add(self: *TimerHeap, timer: Timer) void {
+            self.data.appendAssumeCapacity(timer);
+            self.conn_heap_map[timer.conn_idx] = @intCast(self.data.items.len - 1);
+            self.heap_conn_map[self.data.items.len - 1] = timer.conn_idx;
+            self.siftUp(@intCast(self.data.items.len - 1));
+        }
+
+        fn popMin(self: *TimerHeap) ?Timer {
+            if (self.data.items.len == 0) {
+                return null;
+            }
+
+            if (self.data.items.len > 1) {
+                self.swap(0, self.data.items.len - 1);
+            }
+            self.data.items.len -= 1;
+
+            self.siftDown(0);
+
+            return self.data.items.ptr[self.data.items.len];
+        }
+
+        fn remove(self: *TimerHeap, conn_idx: u32) void {
+            const idx = self.conn_heap_map[conn_idx];
+
+            assert(idx < self.data.items.len);
+
+            if (self.data.items.len == 1 or idx == 0) {
+                _ = self.popMin();
+                return;
+            }
+
+            self.swap(idx, self.data.items.len - 1);
+            self.data.items.len -= 1;
+
+            self.siftUp(idx);
+            self.siftDown(idx);
+        }
+
+        fn siftUp(self: *TimerHeap, idx: u32) void {
+            const parent = idx >> 1;
+            const s = self.data.items;
+
+            if (idx == 0 or s[parent].timestamp.nanoseconds <= s[idx].timestamp.nanoseconds) {
+                return;
+            }
+
+            self.swap(parent, idx);
+            self.siftUp(parent);
+        }
+
+        fn siftDown(self: *TimerHeap, idx: u32) void {
+            const s = self.data.items;
+            const child_1 = (idx + 1) * 2 - 1;
+            const child_2 = child_1 + 1;
+            var smallest = idx;
+
+            if (child_1 < s.len and
+                s[child_1].timestamp.nanoseconds < s[smallest].timestamp.nanoseconds)
+            {
+                smallest = child_1;
+            }
+
+            if (child_2 < s.len and
+                s[child_2].timestamp.nanoseconds < s[smallest].timestamp.nanoseconds)
+            {
+                smallest = child_2;
+            }
+
+            if (smallest == idx) {
+                return;
+            }
+
+            self.swap(smallest, idx);
+            self.siftDown(smallest);
+        }
+
+        /// Assumes a and b are within range.
+        /// Checks a == b;
+        fn swap(self: *TimerHeap, a: usize, b: usize) void {
+            if (a == b) {
+                return;
+            }
+
+            std.mem.swap(Timer, &self.data.items[a], &self.data.items[b]);
+            std.mem.swap(
+                u32,
+                &self.conn_heap_map[self.heap_conn_map[a]],
+                &self.conn_heap_map[self.heap_conn_map[b]],
+            );
+            std.mem.swap(u32, &self.heap_conn_map[a], &self.heap_conn_map[b]);
+        }
+
+        test "add and popmin until empty" {
+            const n: usize = 10;
+            var buf: [n]Timer = undefined;
+            var map1: [n]u32 = undefined;
+            var map2: [n]u32 = undefined;
+            var h: TimerHeap = .init(&buf, &.{ &map1, &map2 });
+
+            var mapping: [n]u32 = std.simd.iota(u32, n);
+
+            var r = std.Random.Xoroshiro128.init(@intCast(testing.random_seed));
+            std.Random.shuffle(r.random(), u32, &mapping);
+
+            for (0..10) |i| {
+                h.add(.{
+                    .conn_idx = @intCast(i),
+                    .timestamp = Io.Timestamp.fromNanoseconds(@intCast(mapping[i])),
+                });
+            }
+            for (0..10) |i| {
+                var x = h.popMin() orelse unreachable;
+                try testing.expectEqual(i, @as(usize, @intCast(x.timestamp.nanoseconds)));
+            }
+        }
+
+        test "remove random" {
+            const n: usize = 10;
+            var buf: [n]Timer = undefined;
+            var map1: [n]u32 = undefined;
+            var map2: [n]u32 = undefined;
+            var h: TimerHeap = .init(&buf, &.{ &map1, &map2 });
+
+            var mapping: [n]u32 = .{ 7, 6, 5, 9, 3, 1, 0, 2, 4, 8 };
+
+            for (0..10) |i| {
+                h.add(.{
+                    .conn_idx = @intCast(i),
+                    .timestamp = Io.Timestamp.fromNanoseconds(@intCast(mapping[i])),
+                });
+            }
+
+            h.remove(0);
+            h.remove(5);
+
+            var expected = [8]u32{ 0, 2, 3, 4, 5, 6, 8, 9 };
+            for (0..8) |i| {
+                var x = h.popMin() orelse unreachable;
+                try testing.expectEqual(expected[i], @as(usize, @intCast(x.timestamp.nanoseconds)));
+            }
+        }
+    };
+
+    const Timer = struct {
+        timestamp: Io.Timestamp,
+        conn_idx: u32,
+    };
+
+    fn init(self: *Worker, allocator: Allocator, addr: []const u8, stop_efd: i32) !void {
+        const max_fd = blk: {
+            var rlimit: linux.rlimit = undefined;
+            switch (linux.errno(linux.getrlimit(.NOFILE, &rlimit))) {
+                else => |e| syscall.errnoBug("getrlimit", e),
+            }
+            break :blk rlimit.max;
+        };
+
+        self.allocator = allocator;
+
+        self.connections = try allocator.alloc(Connection, max_fd);
+        errdefer allocator.free(self.connections);
+
+        self.free_slots = try allocator.alloc(u32, max_fd);
+        errdefer allocator.free(self.free_slots);
+
+        try self.listener.bind(addr, .{ .block = .NonBlocking, .reuse_port = true });
+        errdefer self.listener.close();
+
+        self.timer_mappings[0] = try allocator.alloc(u32, max_fd);
+        errdefer allocator.free(self.timer_mappings[0]);
+
+        self.timer_mappings[1] = try allocator.alloc(u32, max_fd);
+        errdefer allocator.free(self.timer_mappings[1]);
+
+        self.timer_buf = try allocator.alloc(Timer, max_fd);
+        errdefer allocator.free(self.timer_buf);
+
+        self.timers = .init(self.timer_buf, &self.timer_mappings);
+
+        self.stop_efd = stop_efd;
+    }
+
+    fn deinit(self: *Worker) !void {
+        self.allocator.free(self.connections);
+        self.allocator.free(self.free_slots);
+        self.allocator.free(self.timer_mappings[0]);
+        self.allocator.free(self.timer_mappings[1]);
+        self.allocator.free(self.timer_buf);
+        self.listener.close();
     }
 };
 
@@ -795,7 +1039,7 @@ fn listenAndServeOne(self: *Self) Listener.AcceptError!void {
 }
 
 pub fn bind(self: *Self, addr: []const u8) Listener.BindError!void {
-    return self.listener.bind(addr);
+    return self.listener.bind(addr, .{ .block = .NonBlocking, .reuse_port = false });
 }
 
 pub fn serve(self: *Self) void {
@@ -1221,6 +1465,7 @@ fn logErr_deprecated(msg: []const u8, e: anytype) void {
 
 test {
     testing.refAllDecls(@This());
+    _ = Worker.TimerHeap;
 }
 
 test "bind to a connection and read happy" {
