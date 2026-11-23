@@ -46,91 +46,6 @@ retry_state: RetryState,
 map: BufMap,
 
 pub const Listener = struct {
-    /// Expected to be initialized in non-blocking mode.
-    pub const Connection = struct {
-        sock_fd: i32 = -1,
-
-        pub const RwError = error{
-            ConnectionUnusable,
-            WouldBlock,
-        };
-
-        pub fn readv(self: *Connection, iovs: []iovec) RwError!usize {
-            return syscall.recvvRetry(self.sock_fd, iovs) catch |err| switch (err) {
-                error.WouldBlock => |e| e,
-                error.ConnectionReset => |e| {
-                    log.info("connection readv: {t}", .{e});
-                    return RwError.ConnectionUnusable;
-                },
-                error.OutOfMemory => |e| {
-                    log.warn("connection readv: {t}", .{e});
-                    return RwError.ConnectionUnusable;
-                },
-                error.Unexpected => {
-                    log.err("connection readv: unexpected error", .{});
-                    return RwError.ConnectionUnusable;
-                },
-            };
-        }
-
-        pub fn read(self: *Connection, buf: []u8) RwError!usize {
-            return syscall.recvRetry(self.sock_fd, buf) catch |err| switch (err) {
-                error.WouldBlock => |e| e,
-                error.ConnectionReset => |e| {
-                    log.info("connection read: {t}", .{e});
-                    return RwError.ConnectionUnusable;
-                },
-                error.OutOfMemory => |e| {
-                    log.warn("connection read: {t}", .{e});
-                    return RwError.ConnectionUnusable;
-                },
-                error.Unexpected => {
-                    log.err("connection read: unexpected error", .{});
-                    return RwError.ConnectionUnusable;
-                },
-            };
-        }
-
-        pub fn write(self: *Connection, buf: []const u8) RwError!usize {
-            return syscall.sendRetry(self.sock_fd, buf.ptr, buf.len) catch |err| switch (err) {
-                error.ConnectionReset, error.Pipe => |e| {
-                    log.info("connection write: {t}", .{e});
-                    return RwError.ConnectionUnusable;
-                },
-                error.OutOfMemory => |e| {
-                    log.warn("connection write: {t}", .{e});
-                    return RwError.ConnectionUnusable;
-                },
-                error.Unexpected => {
-                    log.err("connection write: unexpected error", .{});
-                    return RwError.ConnectionUnusable;
-                },
-                error.WouldBlock => |e| return e, 
-            };
-        }
-
-        const ReadExactError = error{UnexpectedEof} || RwError;
-
-        pub fn shutdown(self: *Connection) void {
-            const shut_rc = linux.shutdown(self.sock_fd, linux.SHUT.WR);
-            switch (linux.errno(shut_rc)) {
-                .SUCCESS, .NOTCONN => {},
-                else => |e| syscall.errnoBug("shutdown", e),
-            }
-        }
-
-        pub fn close(self: *Connection) void {
-            const rc = linux.close(self.sock_fd);
-            switch (linux.errno(rc)) {
-                .SUCCESS, .INTR => {},
-                .BADF => |e| syscall.errnoBug("close", e),
-                else => |e| logErr_deprecated("closing connection", e),
-            }
-            self.sock_fd = -1;
-            return;
-        }
-    };
-
     sock_fd: i32 = -1,
     backlog: u32 = 511,
 
@@ -269,6 +184,91 @@ pub const Listener = struct {
             .NOBUFS => return AddrError.InsufficientMemory,
             else => |e| syscall.errnoBug("getsockname", e),
         }
+    }
+};
+
+/// Expected to be initialized in non-blocking mode.
+pub const Connection = struct {
+    sock_fd: i32 = -1,
+
+    pub const RwError = error{
+        ConnectionUnusable,
+        WouldBlock,
+    };
+
+    pub fn readv(self: *Connection, iovs: []iovec) RwError!usize {
+        return syscall.recvvRetry(self.sock_fd, iovs) catch |err| switch (err) {
+            error.WouldBlock => |e| e,
+            error.ConnectionReset => |e| {
+                log.info("connection readv: {t}", .{e});
+                return RwError.ConnectionUnusable;
+            },
+            error.OutOfMemory => |e| {
+                log.warn("connection readv: {t}", .{e});
+                return RwError.ConnectionUnusable;
+            },
+            error.Unexpected => {
+                log.err("connection readv: unexpected error", .{});
+                return RwError.ConnectionUnusable;
+            },
+        };
+    }
+
+    pub fn read(self: *Connection, buf: []u8) RwError!usize {
+        return syscall.recvRetry(self.sock_fd, buf) catch |err| switch (err) {
+            error.WouldBlock => |e| e,
+            error.ConnectionReset => |e| {
+                log.info("connection read: {t}", .{e});
+                return RwError.ConnectionUnusable;
+            },
+            error.OutOfMemory => |e| {
+                log.warn("connection read: {t}", .{e});
+                return RwError.ConnectionUnusable;
+            },
+            error.Unexpected => {
+                log.err("connection read: unexpected error", .{});
+                return RwError.ConnectionUnusable;
+            },
+        };
+    }
+
+    pub fn write(self: *Connection, buf: []const u8) RwError!usize {
+        return syscall.sendRetry(self.sock_fd, buf.ptr, buf.len) catch |err| switch (err) {
+            error.ConnectionReset, error.Pipe => |e| {
+                log.info("connection write: {t}", .{e});
+                return RwError.ConnectionUnusable;
+            },
+            error.OutOfMemory => |e| {
+                log.warn("connection write: {t}", .{e});
+                return RwError.ConnectionUnusable;
+            },
+            error.Unexpected => {
+                log.err("connection write: unexpected error", .{});
+                return RwError.ConnectionUnusable;
+            },
+            error.WouldBlock => |e| return e,
+        };
+    }
+
+    const ReadExactError = error{UnexpectedEof} || RwError;
+
+    pub fn shutdown(self: *Connection) void {
+        const shut_rc = linux.shutdown(self.sock_fd, linux.SHUT.WR);
+        switch (linux.errno(shut_rc)) {
+            .SUCCESS, .NOTCONN => {},
+            else => |e| syscall.errnoBug("shutdown", e),
+        }
+    }
+
+    pub fn close(self: *Connection) void {
+        const rc = linux.close(self.sock_fd);
+        switch (linux.errno(rc)) {
+            .SUCCESS, .INTR => {},
+            .BADF => |e| syscall.errnoBug("close", e),
+            else => |e| logErr_deprecated("closing connection", e),
+        }
+        self.sock_fd = -1;
+        return;
     }
 };
 
@@ -794,7 +794,7 @@ pub fn serve(self: *Self) void {
     }
 }
 
-fn handleConnection(self: *Self, conn: *Listener.Connection) error{Stop}!void {
+fn handleConnection(self: *Self, conn: *Connection) error{Stop}!void {
     defer self.request_bufs.reset(self.allocator);
     var should_continue = true;
 
@@ -803,7 +803,7 @@ fn handleConnection(self: *Self, conn: *Listener.Connection) error{Stop}!void {
     }
 }
 
-fn handleRequest(self: *Self, conn: *Listener.Connection) error{Stop}!bool {
+fn handleRequest(self: *Self, conn: *Connection) error{Stop}!bool {
     var frame_buf: [response.frame_size]u8 = undefined;
     var iovec_buf: [2]iovec_const = undefined;
 
@@ -855,7 +855,7 @@ const BeforeWriteError = error{
 
 fn handleRequestBeforeWrite(
     self: *Self,
-    conn: *Listener.Connection,
+    conn: *Connection,
     frame_buf: *[response.frame_size]u8,
     iovec_buf: *[2]iovec_const,
 ) BeforeWriteError![]iovec_const {
@@ -917,7 +917,7 @@ const ReadRequestError = error{
 
 fn readRequest(
     self: *Self,
-    conn: *Listener.Connection,
+    conn: *Connection,
 ) ReadRequestError!Request {
     const idle_deadline = self.makeDeadline(self.idle_timeout);
     var fds: [1]linux.pollfd = .{syscall.pollfd(conn.sock_fd, linux.POLL.IN)};
@@ -997,7 +997,7 @@ const Stoppable = enum {
 
 fn readConnection(
     self: *Self,
-    conn: *Listener.Connection,
+    conn: *Connection,
     fds: *[1]linux.pollfd,
     deadline: Clock.Timestamp,
     stoppable: Stoppable,
@@ -1042,13 +1042,13 @@ const WriteError = error{
 };
 
 /// Shuts down the write side of the connection. Caller must close after calling this.
-fn writeDrain(self: *Self, conn: *Listener.Connection, buf: []const u8) void {
+fn writeDrain(self: *Self, conn: *Connection, buf: []const u8) void {
     self.writeAll(conn, buf) catch return;
     conn.shutdown();
     self.drain(conn);
 }
 
-fn drain(self: *Self, conn: *Listener.Connection) void {
+fn drain(self: *Self, conn: *Connection) void {
     const deadline = self.makeDeadline(self.grace_period);
     var pollfd = syscall.pollfd(conn.sock_fd, linux.POLL.IN);
     var i: usize = 0;
@@ -1071,7 +1071,7 @@ fn drain(self: *Self, conn: *Listener.Connection) void {
 
 fn writevAll(
     self: *Self,
-    conn: *Listener.Connection,
+    conn: *Connection,
     iovs: []iovec_const,
 ) WriteError!void {
     const deadline = self.makeDeadline(self.write_timeout);
@@ -1090,7 +1090,7 @@ fn writevAll(
 
 fn writeAll(
     self: *Self,
-    conn: *Listener.Connection,
+    conn: *Connection,
     buf: []const u8,
 ) WriteError!void {
     const deadline = self.makeDeadline(self.write_timeout);
@@ -1099,7 +1099,7 @@ fn writeAll(
 
 fn writeAllPoll(
     self: *Self,
-    conn: *Listener.Connection,
+    conn: *Connection,
     buf: []const u8,
     deadline: Clock.Timestamp,
 ) WriteError!void {
