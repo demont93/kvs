@@ -45,7 +45,7 @@ retry_state: RetryState,
 
 map: BufMap,
 
-pub const Listener = struct {
+const Listener = struct {
     sock_fd: i32 = -1,
     backlog: u32 = 511,
 
@@ -102,13 +102,13 @@ pub const Listener = struct {
         }
     }
 
-    pub const AcceptError = error{
+    const AcceptError = error{
         SystemResources,
         ConnectionFailed,
         Stop,
     };
 
-    pub fn accept(self: *Listener) AcceptError!Connection {
+    fn accept(self: *Listener) AcceptError!Connection {
         var peer_addr: linux.sockaddr = undefined;
         var peer_addr_len: linux.socklen_t = @sizeOf(@TypeOf(peer_addr));
         const conn_sock_fd = while (true) {
@@ -160,7 +160,7 @@ pub const Listener = struct {
         return Connection{ .sock_fd = conn_sock_fd };
     }
 
-    pub fn close(self: *Listener) void {
+    fn close(self: *Listener) void {
         if (self.sock_fd != -1) {
             const close_rc = linux.close(self.sock_fd);
             switch (linux.errno(close_rc)) {
@@ -171,12 +171,12 @@ pub const Listener = struct {
         }
     }
 
-    pub const AddrError = error{
+    const AddrError = error{
         InsufficientMemory,
         InvalidAddr,
     };
 
-    pub fn localAddr(self: Listener, addr: *linux.sockaddr, len: *u32) AddrError!void {
+    fn localAddr(self: Listener, addr: *linux.sockaddr, len: *u32) AddrError!void {
         const rc = linux.getsockname(self.sock_fd, addr, len);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
@@ -188,15 +188,15 @@ pub const Listener = struct {
 };
 
 /// Expected to be initialized in non-blocking mode.
-pub const Connection = struct {
+const Connection = struct {
     sock_fd: i32 = -1,
 
-    pub const RwError = error{
+    const RwError = error{
         ConnectionUnusable,
         WouldBlock,
     };
 
-    pub fn readv(self: *Connection, iovs: []iovec) RwError!usize {
+    fn readv(self: *Connection, iovs: []iovec) RwError!usize {
         return syscall.recvvRetry(self.sock_fd, iovs) catch |err| switch (err) {
             error.WouldBlock => |e| e,
             error.ConnectionReset => |e| {
@@ -214,7 +214,7 @@ pub const Connection = struct {
         };
     }
 
-    pub fn read(self: *Connection, buf: []u8) RwError!usize {
+    fn read(self: *Connection, buf: []u8) RwError!usize {
         return syscall.recvRetry(self.sock_fd, buf) catch |err| switch (err) {
             error.WouldBlock => |e| e,
             error.ConnectionReset => |e| {
@@ -232,7 +232,7 @@ pub const Connection = struct {
         };
     }
 
-    pub fn write(self: *Connection, buf: []const u8) RwError!usize {
+    fn write(self: *Connection, buf: []const u8) RwError!usize {
         return syscall.sendRetry(self.sock_fd, buf.ptr, buf.len) catch |err| switch (err) {
             error.ConnectionReset, error.Pipe => |e| {
                 log.info("connection write: {t}", .{e});
@@ -252,7 +252,7 @@ pub const Connection = struct {
 
     const ReadExactError = error{UnexpectedEof} || RwError;
 
-    pub fn shutdown(self: *Connection) void {
+    fn shutdown(self: *Connection) void {
         const shut_rc = linux.shutdown(self.sock_fd, linux.SHUT.WR);
         switch (linux.errno(shut_rc)) {
             .SUCCESS, .NOTCONN => {},
@@ -260,7 +260,7 @@ pub const Connection = struct {
         }
     }
 
-    pub fn close(self: *Connection) void {
+    fn close(self: *Connection) void {
         const rc = linux.close(self.sock_fd);
         switch (linux.errno(rc)) {
             .SUCCESS, .INTR => {},
