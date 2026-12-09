@@ -130,6 +130,7 @@ const Listener = struct {
         Stop,
     };
 
+    /// Returns a connection fd.
     fn accept(self: *Listener) AcceptError!i32 {
         var peer_addr: linux.sockaddr = undefined;
         var peer_addr_len: linux.socklen_t = @sizeOf(@TypeOf(peer_addr));
