@@ -111,6 +111,10 @@ const Worker = struct {
         }
 
         fn remove(self: *TimerHeap, conn_idx: u32) void {
+            if (conn_idx >= self.conn_heap_map.len) {
+                return;
+            }
+
             const idx = self.conn_heap_map[conn_idx];
 
             assert(idx < self.data.items.len);
@@ -264,19 +268,23 @@ const Worker = struct {
         server: *const Self,
         stop_efd: i32,
         signal_fd: i32,
-    ) error{OutOfMemory}!void {
+    ) (error{OutOfMemory} || Listener.InitError)!void {
         const max_fd = blk: {
             var rlimit: linux.rlimit = undefined;
             switch (linux.errno(linux.getrlimit(.NOFILE, &rlimit))) {
+                .SUCCESS => {},
                 else => |e| syscall.errnoBug("getrlimit", e),
             }
-            break :blk rlimit.max;
+            break :blk rlimit.cur;
         };
 
         self.allocator = allocator;
         self.io = io;
 
         self.server = server;
+
+        try self.listener.init(.{ .block = .NonBlocking, .reuse_port = true });
+        errdefer self.listener.close();
 
         self.connections = try allocator.alloc(Connection, max_fd);
         errdefer allocator.free(self.connections);
@@ -303,7 +311,7 @@ const Worker = struct {
         self.epoll_fd = -1;
     }
 
-    fn deinit(self: *Worker) !void {
+    fn deinit(self: *Worker) void {
         self.allocator.free(self.connections);
         self.free_slots.deinit(self.allocator);
         self.allocator.free(self.timer_mappings[0]);
@@ -312,8 +320,8 @@ const Worker = struct {
         self.listener.close();
     }
 
-    fn bind(self: *Worker, addr: []const u8) !void {
-        try self.listener.bind(addr, .{ .block = .NonBlocking, .reuse_port = true });
+    fn bind(self: *Worker, addr: linux.sockaddr) !void {
+        try self.listener.bind(addr);
     }
 
     fn run(self: *Worker) error{ SystemResources, ConnectionUnusable }!void {
@@ -459,26 +467,24 @@ const Listener = struct {
     sock_fd: i32 = -1,
     backlog: u32 = 511,
 
-    const BindError = error{
-        PermissionDenied,
-        TooManyOpenFiles,
-        InsufficientMemory,
-        InvalidAddress,
-        AddressInUse,
-    };
-
     const Options = struct {
         block: syscall.SockBlock,
         reuse_port: bool,
     };
 
-    fn bind(self: *Listener, addr: []const u8, opts: Options) BindError!void {
+    const InitError = error{
+        PermissionDenied,
+        TooManyOpenFiles,
+        OutOfMemory,
+    };
+
+    fn init(self: *Listener, opts: Options) InitError!void {
         const socket_rc = syscall.socket(opts.block);
         switch (linux.errno(socket_rc)) {
             .SUCCESS => self.sock_fd = @intCast(socket_rc),
-            .ACCES => return BindError.PermissionDenied,
-            .MFILE, .NFILE => return BindError.TooManyOpenFiles,
-            .NOBUFS, .NOMEM => return BindError.InsufficientMemory,
+            .ACCES => return error.PermissionDenied,
+            .MFILE, .NFILE => return error.TooManyOpenFiles,
+            .NOBUFS, .NOMEM => return error.OutOfMemory,
             else => |e| syscall.errnoBug("socket", e),
         }
 
@@ -511,18 +517,25 @@ const Listener = struct {
                 else => |e| syscall.errnoBug("setsockopt", e),
             }
         }
+    }
 
-        const sock_addr = syscall.parse_addr(addr) orelse return BindError.InvalidAddress;
+    const BindError = error{
+        AddressInUse,
+        InvalidAddress,
+        OutOfMemory,
+    };
+
+    fn bind(self: *Listener, addr: linux.sockaddr) BindError!void {
         const bind_rc = linux.bind(
             self.sock_fd,
-            @ptrCast(&sock_addr),
-            @sizeOf(@TypeOf(sock_addr)),
+            &addr,
+            @sizeOf(@TypeOf(addr)),
         );
         switch (linux.errno(bind_rc)) {
             .SUCCESS => {},
             .ACCES, .ADDRNOTAVAIL, .FAULT => return BindError.InvalidAddress,
             .ADDRINUSE => return BindError.AddressInUse,
-            .NOMEM => return BindError.InsufficientMemory,
+            .NOMEM => return BindError.OutOfMemory,
             else => |e| syscall.errnoBug("bind", e),
         }
 
@@ -600,16 +613,17 @@ const Listener = struct {
     }
 
     const AddrError = error{
-        InsufficientMemory,
-        InvalidAddr,
+        OutOfMemory,
+        InvalidAddress,
     };
 
-    fn localAddr(self: Listener, addr: *linux.sockaddr, len: *u32) AddrError!void {
-        const rc = linux.getsockname(self.sock_fd, addr, len);
+    fn localAddr(self: Listener, addr: *linux.sockaddr) AddrError!void {
+        var len: u32 = @sizeOf(@TypeOf(addr.*));
+        const rc = linux.getsockname(self.sock_fd, addr, &len);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
-            .FAULT, .INVAL => return AddrError.InvalidAddr,
-            .NOBUFS => return AddrError.InsufficientMemory,
+            .FAULT, .INVAL => return AddrError.InvalidAddress,
+            .NOBUFS => return AddrError.OutOfMemory,
             else => |e| syscall.errnoBug("getsockname", e),
         }
     }
@@ -1095,59 +1109,59 @@ const RequestBuffers = struct {
         return lst.capacity - lst.items.len;
     }
 
-    // test "parse errors" {
-    //     var rb: RequestBuffers = undefined;
-    //     var tail_buf: [64]u8 = undefined;
-    //     rb.init(&tail_buf);
+    test "parse errors" {
+        var rb: RequestBuffers = undefined;
+        var tail_buf: [64]u8 = undefined;
+        rb.init(&tail_buf);
 
-    //     try testing.expect(!rb.done());
+        try testing.expect(!rb.done());
 
-    //     const region = rb.writeRegion();
-    //     const n = testWriteIovs(region.?, &[_]u8{0} ** 10);
-    //     rb.commit(testing.allocator, n);
+        const region = rb.writeRegion();
+        const n = testWriteIovs(region, &[_]u8{0} ** 10);
+        rb.commit(testing.allocator, n);
 
-    //     try testing.expect(rb.done());
-    //     var diag: Diagnostics = undefined;
-    //     try testing.expectEqual(null, rb.claimRequest(testing.allocator, &diag));
-    //     try testing.expectEqual(request.InvalidFrame.malformed, diag.parse);
+        try testing.expect(rb.done());
+        var diag: Diagnostics = undefined;
+        try testing.expectEqual(null, rb.claimRequest(testing.allocator, &diag));
+        try testing.expectEqual(request.InvalidFrame.malformed, diag.parse);
 
-    //     rb.reset(testing.allocator);
-    //     const region2 = rb.writeRegion();
-    //     const n2 = testWriteIovs(region2.?, "\x00\x00\x00\x00\x00\x00\x00\x01\x00");
-    //     rb.commit(testing.allocator, n2);
-    //     try testing.expect(rb.done());
-    // }
+        rb.reset(testing.allocator);
+        const region2 = rb.writeRegion();
+        const n2 = testWriteIovs(region2, "\x00\x00\x00\x00\x00\x00\x00\x01\x00");
+        rb.commit(testing.allocator, n2);
+        try testing.expect(rb.done());
+    }
 
-    // test "batched request is retained" {
-    //     var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    //     defer arena.deinit();
+    test "batched request is retained" {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
 
-    //     var rb: RequestBuffers = undefined;
-    //     var tail_buf: [64]u8 = undefined;
-    //     rb.init(&tail_buf);
+        var rb: RequestBuffers = undefined;
+        var tail_buf: [64]u8 = undefined;
+        rb.init(&tail_buf);
 
-    //     try testing.expect(!rb.done());
+        try testing.expect(!rb.done());
 
-    //     const msg = try request.encodeAlloc(.get, "hello", "", arena.allocator());
-    //     const msg2 = try request.encodeAlloc(.get, "hola", "", arena.allocator());
-    //     const merged = try std.mem.concat(arena.allocator(), u8, &.{ msg, msg2 });
+        const msg = try request.encodeAlloc(.get, "hello", "", arena.allocator());
+        const msg2 = try request.encodeAlloc(.get, "hola", "", arena.allocator());
+        const merged = try std.mem.concat(arena.allocator(), u8, &.{ msg, msg2 });
 
-    //     const region = rb.writeRegion();
-    //     const n = testWriteIovs(region.?, merged);
-    //     rb.commit(testing.allocator, n);
+        const region = rb.writeRegion();
+        const n = testWriteIovs(region, merged);
+        rb.commit(testing.allocator, n);
 
-    //     try testing.expect(rb.done());
-    //     const req = rb.claimRequest(testing.allocator, null).?;
-    //     defer testing.allocator.free(req.key);
-    //     try testing.expectEqualSlices(u8, "hello", req.key);
+        try testing.expect(rb.done());
+        const req = rb.claimRequest(testing.allocator, null).?;
+        defer testing.allocator.free(req.key);
+        try testing.expectEqualSlices(u8, "hello", req.key);
 
-    //     try testing.expect(rb.done());
-    //     const req2 = rb.claimRequest(testing.allocator, null).?;
-    //     defer testing.allocator.free(req2.key);
-    //     try testing.expectEqualSlices(u8, "hola", req2.key);
+        try testing.expect(rb.done());
+        const req2 = rb.claimRequest(testing.allocator, null).?;
+        defer testing.allocator.free(req2.key);
+        try testing.expectEqualSlices(u8, "hola", req2.key);
 
-    //     try testing.expect(!rb.done());
-    // }
+        try testing.expect(!rb.done());
+    }
 
     fn testWriteIovs(iovs: []iovec, buf: []const u8) usize {
         var i: usize = 0;
@@ -1171,24 +1185,6 @@ pub const ServerOpts = struct {
     read_buf_size: usize = 1024 * 4,
     max_drain: usize = 1024 * 4,
 };
-
-// const Action = enum {
-//     first_read,
-//     subsequent_reads,
-//     write,
-//     encode,
-//     handler,
-
-//     fn description(self: Action) []const u8 {
-//         return switch (self) {
-//             .first_read => "reading request after idle",
-//             .subsequent_reads => "reading remaining request",
-//             .write => "writing response",
-//             .encode => "encoding response",
-//             .handler => "handling request",
-//         };
-//     }
-// };
 
 const RetryState = struct {
     const max_backoff: i32 = 1600;
@@ -1256,7 +1252,7 @@ pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) error{S
         w.init(allocator, self.io, self, efd, signal_fd) catch |err| {
             log.err("worker init: {t}", .{err});
             for (0..i) |k| {
-                try self.workers[k].deinit();
+                self.workers[k].deinit();
             }
             return error.SystemResources;
         };
@@ -1271,6 +1267,9 @@ pub fn close(self: *Self) void {
     linux.sigaddset(&mask, linux.SIG.INT);
     syscall.sigprocmask(linux.SIG.UNBLOCK, &mask, null);
     closeWarn(self.signal_fd, "signal fd");
+    for (self.workers) |*w| {
+        w.deinit();
+    }
     self.allocator.free(self.workers);
     self.allocator.free(self.worker_threads);
 }
@@ -1297,8 +1296,20 @@ fn signalFd(oldmask: *linux.sigset_t) error{SystemResources}!i32 {
 }
 
 pub fn bind(self: *Self, addr: []const u8) Listener.BindError!void {
-    for (self.workers) |*w| {
-        try w.bind(addr);
+    if (self.workers.len == 0) {
+        return;
+    }
+
+    const addrin: linux.sockaddr = @bitCast(syscall.parseAddr(addr) orelse
+        return Listener.BindError.InvalidAddress);
+
+    try self.workers[0].bind(@bitCast(addrin));
+
+    var local_addr: linux.sockaddr.in = undefined;
+    try self.workers[0].listener.localAddr(@ptrCast(&local_addr));
+
+    for (self.workers[1..]) |*w| {
+        try w.bind(@bitCast(local_addr));
     }
 }
 
@@ -1327,423 +1338,6 @@ fn publishClosed(close_fd: i32) void {
     }
 }
 
-// pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) error{OutOfMemory}!void {
-//     self.io = io;
-//     self.allocator = allocator;
-
-//     self.listener = .{};
-
-//     self.retry_state = .{};
-
-//     // Allocate buffers from one block.
-//     const mem_size = allocSize(opts.read_buf_size, opts.max_drain);
-//     self.mem_buf = try allocator.alignedAlloc(
-//         u8,
-//         .fromByteUnits(std.atomic.cache_line),
-//         mem_size.size,
-//     );
-//     self.request_bufs.init(self.mem_buf[0..mem_size.split]);
-//     self.drain_buf = self.mem_buf[mem_size.split..];
-
-//     self.read_timeout = opts.read_timeout;
-//     self.write_timeout = opts.write_timeout;
-//     self.idle_timeout = opts.idle_timeout;
-//     self.grace_period = opts.grace_period;
-
-//     self.map = BufMap.init(allocator);
-
-//     installSigHandler();
-// }
-
-// pub fn listenAndServe(
-//     self: *Self,
-//     addr: []const u8,
-// ) void {
-//     self.bind(addr) catch |e| {
-//         debug.print("failed to bind to address {s}: {s}\n", .{ addr, @errorName(e) });
-//         return;
-//     };
-
-//     var localaddr: linux.sockaddr.in = undefined;
-//     self.localAddr(&localaddr) catch |e| {
-//         debug.print("failed to get local address: {s}\n", .{@errorName(e)});
-//         return;
-//     };
-
-//     const addr_str = formatAddr(localaddr);
-//     debug.print("Listening and serving on {s}\n", .{std.mem.span(addr_str[0..].ptr)});
-
-//     self.serve();
-// }
-
-// fn listenAndServeOne(self: *Self) Listener.AcceptError!void {
-//     var conn: Connection = undefined;
-//     const fd = try self.listener.accept();
-//     conn.init(fd);
-//     defer conn.close(self.allocator);
-//     try self.handleConnection(&conn);
-// }
-
-// pub fn serve(self: *Self) void {
-//     var conn: Connection = undefined;
-
-//     while (true) {
-//         const fd = self.listener.accept() catch |err| switch (err) {
-//             error.Stop => {
-//                 log.info("stopping the server", .{});
-//                 return;
-//             },
-//             error.ConnectionFailed => {
-//                 self.retry_state.resetBackoff();
-//                 continue;
-//             },
-//             error.SystemResources => {
-//                 self.retry_state.wait(self.io);
-//                 continue;
-//             },
-//         };
-
-//         self.retry_state.resetBackoff();
-
-//         conn.init(fd);
-//         // // const result = self.handleConnection(&conn);
-//         // conn.close(self.allocator);
-
-//         // result catch |e| {
-//         //     switch (e) {
-//         //         error.Stop => {
-//         //             log.info("stopping the server", .{});
-//         //             return;
-//         //         },
-//         //     }
-//         // };
-//     }
-// }
-
-// fn handleConnection(self: *Self, conn: *Connection) error{Stop}!void {
-//     defer self.request_bufs.reset(self.allocator);
-//     var should_continue = true;
-
-//     while (should_continue) {
-
-//         // should_continue = try self.handleRequest(conn);
-//     }
-// }
-
-// fn handleRequest(self: *Request, conn: *Connection) error{Stop}!bool {
-//     var frame_buf: [response.frame_size]u8 = undefined;
-//     var iovec_buf: [2]iovec_const = undefined;
-
-//     const resp = self.handleRequestBeforeWrite(
-//         conn,
-//         &frame_buf,
-//         &iovec_buf,
-//     ) catch |err| switch (err) {
-//         error.Stop => |e| return e,
-//         error.Finished => return false,
-//         error.ConnectionUnusable => {
-//             log.info("connection: unusable", .{});
-//             return false;
-//         },
-//         else => |respond_err| {
-//             log.info("connection: {t}", .{respond_err});
-//             const err_response = switch (respond_err) {
-//                 error.SystemResources => response.internal,
-//                 error.BadRequest => response.invalid,
-//                 error.Timeout => response.timeout,
-//             };
-//             self.writeDrain(conn, err_response);
-//             return false;
-//         },
-//     };
-
-//     self.writevAll(conn, resp) catch |err| switch (err) {
-//         error.ConnectionUnusable => {
-//             log.info("connection: unusable", .{});
-//             return false;
-//         },
-//         error.Timeout => {
-//             log.info("connection: write timeout", .{});
-//             return false;
-//         },
-//     };
-
-//     return true;
-// }
-
-// const BeforeWriteError = error{
-//     Timeout,
-//     SystemResources,
-//     Stop,
-//     ConnectionUnusable,
-//     BadRequest,
-//     Finished,
-// };
-
-// fn handleRequestBeforeWrite(
-//     self: *Worker,
-//     conn: *Connection,
-//     frame_buf: *[response.frame_size]u8,
-//     iovec_buf: *[2]iovec_const,
-// ) BeforeWriteError![]iovec_const {
-//     const req = try self.readRequest(conn);
-
-//     return self.handler(frame_buf, iovec_buf, req) catch |e| {
-//         log.warn("request handler: {t}", .{e});
-//         return error.SystemResources;
-//     };
-// }
-
-// fn handler(
-//     self: *Self,
-//     frame_buf: *[response.frame_size]u8,
-//     iovec_buf: *[2]iovec_const,
-//     req: Request,
-// ) error{OutOfMemory}![]iovec_const {
-//     switch (req.op) {
-//         .get => {
-//             defer self.allocator.free(req.key);
-
-//             if (self.map.get(req.key)) |v| {
-//                 return response.valueV(iovec_buf, frame_buf, v);
-//             } else {
-//                 return response.iov(iovec_buf[0..1], response.not_found);
-//             }
-//         },
-//         .del => {
-//             defer self.allocator.free(req.key);
-
-//             if (self.map.hash_map.fetchRemove(req.key)) |kv| {
-//                 self.map.hash_map.allocator.free(kv.key);
-//                 self.map.hash_map.allocator.free(kv.value);
-//                 return response.iov(iovec_buf[0..1], response.ok);
-//             } else {
-//                 return response.iov(iovec_buf[0..1], response.not_found);
-//             }
-//         },
-//         .set => {
-//             if (self.map.putMove(req.key, req.value.?)) |_| {
-//                 return response.iov(iovec_buf[0..1], response.ok);
-//             } else |e| {
-//                 self.allocator.free(req.key);
-//                 self.allocator.free(req.value.?);
-//                 return e;
-//             }
-//         },
-//     }
-// }
-
-// const ReadRequestError = error{
-//     ConnectionUnusable,
-//     SystemResources,
-//     BadRequest,
-//     Timeout,
-//     Stop,
-//     Finished,
-// };
-
-// fn readRequest(
-//     self: *Worker,
-//     conn: *Connection,
-// ) ReadRequestError!Request {
-//     const idle_deadline = self.makeDeadline(self.idle_timeout);
-//     var fds: [1]linux.pollfd = .{syscall.pollfd(conn.sock_fd, linux.POLL.IN)};
-
-//     if (!self.request_bufs.done()) {
-//         const n_read = self.readConnection(
-//             conn,
-//             &fds,
-//             idle_deadline,
-//             .stoppable,
-//         ) catch |err| switch (err) {
-//             error.Timeout => |e| {
-//                 log.info("read request: idle connection timeout", .{});
-//                 return e;
-//             },
-//             else => |e| return e,
-//         };
-
-//         if (n_read == 0) {
-//             return error.Finished;
-//         }
-
-//         self.request_bufs.commit(self.allocator, n_read);
-//     }
-
-//     const read_deadline = self.makeDeadline(self.read_timeout);
-
-//     while (!self.request_bufs.done()) {
-//         const n_read = self.readConnection(
-//             conn,
-//             &fds,
-//             read_deadline,
-//             .non_stoppable,
-//         ) catch |err| switch (err) {
-//             error.Timeout => |e| {
-//                 log.info("read request: read timeout", .{});
-//                 return e;
-//             },
-//             else => |e| return e,
-//         };
-
-//         if (n_read == 0) {
-//             log.debug("read request: unexpected end of file", .{});
-//             return error.BadRequest;
-//         }
-
-//         self.request_bufs.commit(self.allocator, n_read);
-//     }
-
-//     var rb_diag: RequestBuffers.Diagnostics = undefined;
-//     return self.request_bufs.claimRequest(self.allocator, &rb_diag) orelse {
-//         const err = switch (rb_diag) {
-//             .oom => blk: {
-//                 log.warn("parse request: out of memory", .{});
-//                 break :blk error.SystemResources;
-//             },
-//             .parse => |v| blk: {
-//                 log.debug("parse request: {t}", .{v});
-//                 break :blk error.BadRequest;
-//             },
-//         };
-//         return err;
-//     };
-// }
-
-// const ReadConnectionError = error{
-//     ConnectionUnusable,
-//     SystemResources,
-//     Timeout,
-//     Stop,
-// };
-
-// const Stoppable = enum {
-//     stoppable,
-//     non_stoppable,
-// };
-
-// fn readConnection(
-//     self: *Worker,
-//     conn: *Connection,
-//     fds: *[1]linux.pollfd,
-//     deadline: Clock.Timestamp,
-//     stoppable: Stoppable,
-// ) ReadConnectionError!usize {
-//     return while (true) {
-//         const iovs = self.request_bufs.writeRegion().?;
-//         const read_result = conn.readv(iovs);
-
-//         if (read_result) |n| break n else |err| switch (err) {
-//             error.WouldBlock => {},
-//             else => |e| return e,
-//         }
-
-//         while (true) {
-//             if (stoppable == .stoppable and stop.load(.monotonic)) return error.Stop;
-//             _ = syscall.poll(
-//                 self.io,
-//                 fds,
-//                 deadline,
-//             ) catch |err| switch (err) {
-//                 error.Intr => continue,
-//                 error.OutOfMemory, error.TooManyPollFds => |e| {
-//                     log.warn("poll: {t}", .{e});
-//                     return error.SystemResources;
-//                 },
-//                 error.Unexpected => return error.ConnectionUnusable,
-//                 else => |e| return e,
-//             };
-//             break;
-//         }
-//     };
-// }
-
-// /// Shuts down the write side of the connection. Caller must close after calling this.
-// fn writeDrain(self: *Self, conn: *Connection, buf: []const u8) void {
-//     self.writeAll(conn, buf) catch return;
-//     conn.shutdown();
-//     self.drain(conn);
-// }
-
-// fn drain(self: *Self, conn: *Connection) void {
-//     const deadline = self.makeDeadline(self.grace_period);
-//     var pollfd = syscall.pollfd(conn.sock_fd, linux.POLL.IN);
-//     var i: usize = 0;
-//     while (i < self.drain_buf.len) {
-//         _ = syscall.pollRetry(
-//             self.io,
-//             @as(*[1]linux.pollfd, &pollfd),
-//             deadline,
-//         ) catch |e| switch (e) {
-//             error.Timeout, error.Unexpected => return,
-//             error.TooManyPollFds => syscall.zerrnoBug("poll", e),
-//             error.OutOfMemory => log_deprecated("OutOfMemory when draining request\n", .{}),
-//         };
-
-//         const n = conn.read(self.drain_buf[i..]) catch return;
-//         if (n == 0) return;
-//         i += n;
-//     }
-// }
-
-// fn writevAll(
-//     self: *Self,
-//     conn: *Connection,
-//     iovs: []iovec_const,
-// ) WriteError!void {
-//     const deadline = self.makeDeadline(self.write_timeout);
-//     syscall.sendvAllPoll(conn.sock_fd, self.io, iovs, deadline) catch |err| switch (err) {
-//         error.Timeout => |e| return e,
-//         error.Unexpected => {
-//             log.err("write response: unexpected error", .{});
-//             return error.ConnectionUnusable;
-//         },
-//         else => |e| {
-//             log.info("writev response: {t}", .{e});
-//             return error.ConnectionUnusable;
-//         },
-//     };
-// }
-
-// fn writeAll(
-//     self: *Self,
-//     conn: *Connection,
-//     buf: []const u8,
-// ) WriteError!void {
-//     const deadline = self.makeDeadline(self.write_timeout);
-//     try self.writeAllPoll(conn, buf, deadline);
-// }
-
-// fn writeAllPoll(
-//     self: *Self,
-//     conn: *Connection,
-//     buf: []const u8,
-//     deadline: Clock.Timestamp,
-// ) WriteError!void {
-//     syscall.sendAllPoll(
-//         conn.sock_fd,
-//         buf,
-//         deadline,
-//         self.io,
-//     ) catch |err| switch (err) {
-//         error.Timeout => |e| return e,
-//         error.Unexpected => {
-//             log.err("write response: unexpected error", .{});
-//             return error.ConnectionUnusable;
-//         },
-//         error.ConnectionReset, error.OutOfMemory => |e| {
-//             log.warn("write response: {t}", .{e});
-//             return error.ConnectionUnusable;
-//         },
-//         else => |e| syscall.zerrnoBug("send | poll", e),
-//     };
-// }
-
-fn localAddr(self: Self, addr: *linux.sockaddr.in) Listener.AddrError!void {
-    var len: u32 = @sizeOf(@TypeOf(addr));
-    try self.listener.localAddr(@ptrCast(addr), &len);
-}
-
 fn formatAddr(localaddr: linux.sockaddr.in) [22:0]u8 {
     var addr_buf: [22:0]u8 = undefined;
     const bytes: *const [4]u8 = @ptrCast(&localaddr.addr);
@@ -1757,17 +1351,6 @@ fn formatAddr(localaddr: linux.sockaddr.in) [22:0]u8 {
     addr_buf[printed.len] = 0;
     return addr_buf;
 }
-
-// /// Determines the alloc size for a read buffer and a drain buffer, rounded up to cache line size.
-// fn allocSize(req_read_buf: usize, req_drain_buf: usize) struct { size: usize, split: usize } {
-//     const cache_line = std.atomic.cache_line;
-//     const mask: usize = cache_line - 1;
-//     const read_buf: usize = if (req_read_buf & mask > 0)
-//         (req_read_buf & ~mask) + cache_line
-//     else
-//         req_read_buf & ~mask;
-//     return .{ .size = read_buf + req_drain_buf, .split = read_buf };
-// }
 
 /// Expects a non-negative duration. Fails if duration is too long.
 fn toTimeval(duration: Duration) ?linux.timeval {
@@ -1791,9 +1374,48 @@ fn closeWarn(fd: i32, comptime fd_name: []const u8) void {
     }
 }
 
-test {
-    testing.refAllDecls(@This());
-    _ = Worker.TimerHeap;
+test "server starts and binds" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var s: Self = undefined;
+    try s.init(allocator, io, .{ .n_workers = 2 });
+    defer s.close();
+
+    try s.bind("127.0.0.1:0");
+}
+
+test "server starts and closes without bind" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var s: Self = undefined;
+    try s.init(allocator, io, .{ .n_workers = 3 });
+    s.close();
+}
+
+test "binding to port 0 reuses same port for all workers" {
+    var s: Self = undefined;
+    try initTestServer(&s);
+    defer s.close();
+
+    try s.bind("127.0.0.1:0");
+
+    var first_addr: linux.sockaddr.in = undefined;
+    var other_addr: linux.sockaddr.in = undefined;
+
+    try s.workers[0].listener.localAddr(@ptrCast(&first_addr));
+    for (s.workers[1..]) |*w| {
+        try w.listener.localAddr(@ptrCast(&other_addr));
+        try testing.expectEqualDeep(first_addr, other_addr);
+    }
+}
+
+fn initTestServer(s: *Self) !void {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    try s.init(allocator, io, .{ .n_workers = 2 });
 }
 
 // test "bind to a connection and read happy" {

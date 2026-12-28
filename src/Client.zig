@@ -152,7 +152,7 @@ pub fn init(
     self.io = io;
     self.prng = Random.IoSource{ .io = self.io };
     self.last_request = undefined;
-    self.addr = syscall.parse_addr(addr) orelse return error.InvalidAddress;
+    self.addr = syscall.parseAddr(addr) orelse return error.InvalidAddress;
     self.sock_fd = -1;
     self.timeout = opts.timeout;
     self.idle_timeout = opts.idle_timeout;

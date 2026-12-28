@@ -24,7 +24,7 @@ pub fn socket(mode: SockBlock) usize {
     return linux.socket(linux.AF.INET, sock_type, 0);
 }
 
-pub fn parse_addr(addr: []const u8) ?linux.sockaddr.in {
+pub fn parseAddr(addr: []const u8) ?linux.sockaddr.in {
     var addr_u: u32 = 0;
     var octet: u32 = 0;
     var i: usize = 0;
@@ -383,7 +383,7 @@ pub fn iovec_constFromSlice(iov: *iovec_const, slice: []const u8) void {
 }
 
 test "octet parser" {
-    const addr: linux.sockaddr.in = parse_addr("192.168.1.1:8080") orelse .{ .addr = 0, .port = 0 };
+    const addr: linux.sockaddr.in = parseAddr("192.168.1.1:8080") orelse .{ .addr = 0, .port = 0 };
     switch (builtin.target.cpu.arch.endian()) {
         .big => {
             try testing.expectEqual(0xc0a80101, addr.addr);
@@ -408,7 +408,7 @@ fn fuzzAddrParseFn(context: void, smith: *testing.Smith) !void {
         const addr = gen_str_addr(smith, &addr_buf);
         const full_addr = gen_full_addr(smith, &addr_buf, addr.len);
 
-        const result = parse_addr(full_addr);
+        const result = parseAddr(full_addr);
         const resok = if (result) |_| true else false;
 
         const sep_ix = std.mem.findScalar(u8, full_addr, ':');
