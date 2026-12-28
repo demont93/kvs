@@ -353,6 +353,13 @@ pub fn sendvRetry(fd: i32, iovs: []iovec_const) SendError!usize {
     }
 }
 
+pub fn sigprocmask(how: u32, mask: ?*const linux.sigset_t, oldset: ?*linux.sigset_t) void {
+    switch (linux.errno(linux.sigprocmask(how, mask, oldset))) {
+        .SUCCESS => {},
+        else => |e| errnoBug("sigprocmask", e),
+    }
+}
+
 pub fn errnoBug(syscall_name: []const u8, e: linux.E) noreturn {
     debug.panic("bug: unexpected error on {s} call: {t}\n", .{ syscall_name, e });
 }
