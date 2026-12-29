@@ -345,6 +345,7 @@ const Worker = struct {
             }
             self.epoll_fd = @intCast(epoll_create_rc);
         }
+        defer closeWarn(self.epoll_fd, "epoll fd");
 
         // Set initial epoll state.
         try self.epollAdd(self.listener.sock_fd, linux.EPOLL.IN);
@@ -1338,6 +1339,10 @@ pub fn serve(self: *Self) !void {
     }
 }
 
+pub fn stop(self: *Self) void {
+    publishClosed(self.close_efd);
+}
+
 fn publishClosed(close_fd: i32) void {
     const one: u64 = 1;
     switch (linux.errno(linux.write(close_fd, @ptrCast(&one), @sizeOf(u64)))) {
@@ -1417,6 +1422,51 @@ test "binding to port 0 reuses same port for all workers" {
         try w.listener.localAddr(@ptrCast(&other_addr));
         try testing.expectEqualDeep(first_addr, other_addr);
     }
+}
+
+test "serve and stop" {
+    const io = testing.io;
+
+    var s: Self = undefined;
+    try initTestServer(&s);
+    defer s.close();
+
+    try s.bind("127.0.0.1:0");
+
+    var done: Io.Event = .unset;
+    var result: anyerror!void = undefined;
+    var t = try Thread.spawn(.{}, testServe, .{ &s, &result, &done });
+
+    try io.sleep(.fromMilliseconds(100), .awake);
+
+    s.stop();
+
+    const R = union(enum) {
+        done: error{Canceled}!void,
+        timeout: error{Canceled}!void,
+    };
+    const S = Io.Select(R);
+
+    var buf: [2]R = undefined;
+    var sel: S = .init(io, &buf);
+
+    try sel.concurrent(.timeout, Io.sleep, .{ io, Io.Duration.fromSeconds(1), Io.Clock.awake });
+    try sel.concurrent(.done, Io.Event.wait, .{ &done, io });
+
+    const r = try sel.await();
+    sel.cancelDiscard();
+    switch (r) {
+        .done => {},
+        .timeout => debug.panic("server stop hanged", .{}),
+    }
+
+    t.join();
+    try result;
+}
+
+fn testServe(s: *Self, result: *anyerror!void, done_event: *Io.Event) void {
+    result.* = s.serve();
+    done_event.set(testing.io);
 }
 
 fn initTestServer(s: *Self) !void {
