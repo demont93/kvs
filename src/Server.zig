@@ -90,9 +90,12 @@ const Worker = struct {
 
         fn add(self: *TimerHeap, timer: Timer) void {
             self.data.appendAssumeCapacity(timer);
-            self.conn_heap_map[timer.conn_idx] = @intCast(self.data.items.len - 1);
-            self.heap_conn_map[self.data.items.len - 1] = timer.conn_idx;
-            self.siftUp(@intCast(self.data.items.len - 1));
+
+            const heap_idx = self.data.items.len - 1;
+
+            self.conn_heap_map[timer.conn_idx] = @intCast(heap_idx);
+            self.heap_conn_map[heap_idx] = timer.conn_idx;
+            self.siftUp(@intCast(heap_idx));
         }
 
         fn popMin(self: *TimerHeap) ?Timer {
@@ -132,7 +135,11 @@ const Worker = struct {
         }
 
         fn siftUp(self: *TimerHeap, idx: u32) void {
-            const parent = idx >> 1;
+            if (idx == 0) {
+                return;
+            }
+
+            const parent = (idx - 1) >> 1;
             const s = self.data.items;
 
             if (idx == 0 or s[parent].timestamp.nanoseconds <= s[idx].timestamp.nanoseconds) {
@@ -145,7 +152,7 @@ const Worker = struct {
 
         fn siftDown(self: *TimerHeap, idx: u32) void {
             const s = self.data.items;
-            const child_1 = (idx + 1) * 2 - 1;
+            const child_1 = idx * 2 + 1;
             const child_2 = child_1 + 1;
             var smallest = idx;
 
@@ -192,17 +199,18 @@ const Worker = struct {
             var map2: [n]u32 = undefined;
             var h: TimerHeap = .init(&buf, &.{ &map1, &map2 });
 
-            var mapping: [n]u32 = std.simd.iota(u32, n);
+            var timestamps: [n]u32 = std.simd.iota(u32, n);
 
             var r = std.Random.Xoroshiro128.init(@intCast(testing.random_seed));
-            std.Random.shuffle(r.random(), u32, &mapping);
+            std.Random.shuffle(r.random(), u32, &timestamps);
 
             for (0..10) |i| {
                 h.add(.{
                     .conn_idx = @intCast(i),
-                    .timestamp = Io.Timestamp.fromNanoseconds(@intCast(mapping[i])),
+                    .timestamp = Io.Timestamp.fromNanoseconds(@intCast(timestamps[i])),
                 });
             }
+
             for (0..10) |i| {
                 var x = h.popMin() orelse unreachable;
                 try testing.expectEqual(i, @as(usize, @intCast(x.timestamp.nanoseconds)));
