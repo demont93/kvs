@@ -42,6 +42,8 @@ signal_fd: i32,
 
 map: BufMap,
 
+const fd_overhead = 100;
+
 const Worker = struct {
     allocator: Allocator align(std.atomic.cache_line),
     io: Io,
@@ -74,7 +76,10 @@ const Worker = struct {
     stop_efd: i32,
     signal_fd: i32,
 
-    const Slots = struct {
+    const slots = struct {
+        /// These are reserved for control fds at the end of the int range.
+        const n_reserved = 64;
+
         const Reserved = struct {
             const stop_efd = std.math.maxInt(u32);
             const signal_fd = std.math.maxInt(u32) - 1;
@@ -306,16 +311,8 @@ const Worker = struct {
         server: *const Self,
         stop_efd: i32,
         signal_fd: i32,
+        n_slots: usize,
     ) (error{OutOfMemory} || Listener.InitError)!void {
-        const max_fd = blk: {
-            var rlimit: linux.rlimit = undefined;
-            switch (linux.errno(linux.getrlimit(.NOFILE, &rlimit))) {
-                .SUCCESS => {},
-                else => |e| syscall.errnoBug("getrlimit", e),
-            }
-            break :blk rlimit.cur;
-        };
-
         self.allocator = allocator;
         self.io = io;
 
@@ -324,19 +321,19 @@ const Worker = struct {
         try self.listener.init(.{ .block = .NonBlocking, .reuse_port = true });
         errdefer self.listener.close();
 
-        self.connections = try allocator.alloc(Connection, max_fd);
+        self.connections = try allocator.alloc(Connection, n_slots);
         errdefer allocator.free(self.connections);
 
-        try Slots.initFreeStack(&self.free_slots, allocator, max_fd);
+        try slots.initFreeStack(&self.free_slots, allocator, n_slots);
         errdefer self.free_slots.deinit(allocator);
 
-        self.timer_mappings[0] = try allocator.alloc(u32, max_fd);
+        self.timer_mappings[0] = try allocator.alloc(u32, n_slots);
         errdefer allocator.free(self.timer_mappings[0]);
 
-        self.timer_mappings[1] = try allocator.alloc(u32, max_fd);
+        self.timer_mappings[1] = try allocator.alloc(u32, n_slots);
         errdefer allocator.free(self.timer_mappings[1]);
 
-        self.timer_buf = try allocator.alloc(Timer, max_fd);
+        self.timer_buf = try allocator.alloc(Timer, n_slots);
         errdefer allocator.free(self.timer_buf);
 
         self.timers = .init(self.timer_buf, &self.timer_mappings);
@@ -458,7 +455,7 @@ const Worker = struct {
     } || Listener.AcceptError;
 
     fn accept(self: *Worker) AcceptError!void {
-        const free_slot = try Slots.stackPop(&self.free_slots);
+        const free_slot = try slots.stackPop(&self.free_slots);
         errdefer self.free_slots.appendAssumeCapacity(free_slot);
 
         const new_conn_fd = try self.listener.accept();
@@ -512,7 +509,7 @@ const Listener = struct {
         OutOfMemory,
     };
 
-    fn init(self: *Listener, opts: Options) InitError!void {
+    fn init(self: *Listener, opts: Options) Listener.InitError!void {
         const socket_rc = syscall.socket(opts.block);
         switch (linux.errno(socket_rc)) {
             .SUCCESS => self.sock_fd = @intCast(socket_rc),
@@ -1220,7 +1217,12 @@ const RequestBuffers = struct {
 };
 
 pub const ServerOpts = struct {
-    n_workers: usize,
+    /// Set to default or null to use as many workers as cores.
+    n_workers: ?usize = null,
+
+    /// Set to null or default to handle as close as posible to fd soft limit. The max number
+    /// allowed is worker_connections * n_workers + Server.fd_overhead <= max fd soft limit.
+    worker_connections: ?usize = null,
     read_timeout: Duration = .fromSeconds(6),
     write_timeout: Duration = .fromSeconds(6),
     idle_timeout: Duration = .fromSeconds(10),
@@ -1246,7 +1248,14 @@ const RetryState = struct {
     }
 };
 
-pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) error{SystemResources}!void {
+const InitError = error{
+    SystemResources,
+    SystemConfig,
+    ServerConfig,
+    Unexpected,
+};
+
+pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) InitError!void {
     const efd_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     const efd: i32 = switch (linux.errno(efd_rc)) {
         .SUCCESS => @intCast(efd_rc),
@@ -1265,17 +1274,62 @@ pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) error{S
         closeWarn(signal_fd, "signal fd");
     }
 
-    const workers = allocator.alloc(Worker, opts.n_workers) catch |err| {
+    const n_workers: usize = opts.n_workers orelse blk: {
+        var cpuset: linux.cpu_set_t = undefined;
+        const gaf_rc = linux.sched_getaffinity(0, @sizeOf(@TypeOf(cpuset)), &cpuset);
+        switch (linux.errno(gaf_rc)) {
+            .SUCCESS => {},
+            .PERM => {
+                log.err("server init: permission denied to get thread affinity for n_workers", .{});
+                return error.SystemConfig;
+            },
+            else => |e| syscall.errnoBug("sched_getaffinity", e),
+        }
+        break :blk @intCast(linux.CPU_COUNT(cpuset));
+    };
+
+    if (n_workers == 0) {
+        log.err("server init: worker count must be > 0", .{});
+        return error.ServerConfig;
+    }
+
+    const workers = allocator.alloc(Worker, n_workers) catch |err| {
         log.err("alloc: {t}", .{err});
         return error.SystemResources;
     };
     errdefer allocator.free(workers);
 
-    const threads = allocator.alloc(Thread, opts.n_workers) catch |err| {
+    const threads = allocator.alloc(Thread, n_workers) catch |err| {
         log.err("alloc: {t}", .{err});
         return error.SystemResources;
     };
     errdefer allocator.free(threads);
+
+    const fd_soft_limit = blk: {
+        var rlimit: linux.rlimit = undefined;
+        switch (linux.errno(linux.getrlimit(.NOFILE, &rlimit))) {
+            .SUCCESS => {},
+            else => |e| syscall.errnoBug("getrlimit", e),
+        }
+        break :blk rlimit.cur;
+    };
+
+    const worker_connections: usize = opts.worker_connections orelse blk: {
+        break :blk (fd_soft_limit - fd_overhead) / n_workers;
+    };
+
+    if (worker_connections == 0) {
+        log.err("server init: worker connections must be > 0", .{});
+        return error.ServerConfig;
+    }
+
+    if (worker_connections * n_workers + fd_overhead > fd_soft_limit) {
+        log.err(
+            "server init: worker connections * workers + overhead go over the fd soft limit",
+            .{},
+        );
+        return error.SystemConfig;
+    }
 
     self.* = .{
         .allocator = allocator,
@@ -1292,7 +1346,14 @@ pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) error{S
     };
 
     for (self.workers, 0..) |*w, i| {
-        w.init(allocator, self.io, self, efd, signal_fd) catch |err| {
+        w.init(
+            allocator,
+            self.io,
+            self,
+            efd,
+            signal_fd,
+            worker_connections,
+        ) catch |err| {
             log.err("worker init: {t}", .{err});
             for (0..i) |k| {
                 self.workers[k].deinit();
@@ -1534,6 +1595,42 @@ test "serve connect and stop" {
     defer stream.close(io);
 
     Testing.serveJoin(io, &s, &state, &t);
+}
+
+test "max connections do not go over soft fd limit" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var s: Self = undefined;
+
+    var fd_limit: linux.rlimit = undefined;
+    {
+        const limit_rc = linux.getrlimit(.NOFILE, &fd_limit);
+        switch (linux.errno(limit_rc)) {
+            .SUCCESS => {},
+            else => |e| syscall.errnoBug("getrlimit", e),
+        }
+    }
+
+    try testing.expectError(
+        error.SystemConfig,
+        s.init(allocator, io, .{
+            .worker_connections = fd_limit.cur - Self.fd_overhead + 1,
+            .n_workers = 1,
+        }),
+    );
+
+    {
+        const n_workers = 2;
+        const max_worker_connections = (fd_limit.cur - Self.fd_overhead) / n_workers;
+
+        try testing.expectError(
+            error.SystemConfig,
+            s.init(allocator, io, .{
+                .worker_connections = max_worker_connections + 1,
+                .n_workers = n_workers,
+            }),
+        );
+    }
 }
 
 const Testing = struct {
