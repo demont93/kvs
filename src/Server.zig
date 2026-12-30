@@ -54,6 +54,16 @@ const Worker = struct {
     timer_mappings: [2][]u32,
 
     connections: []Connection,
+
+    /// A stack of slots. When the worker accepts a new fd, it takes a slot from the stack and pairs
+    /// the new fd to the slot. When the connection is finished, the slot is put back into the stack
+    /// and the fd is unpaired from the slot.
+    ///
+    /// The slots are initialized with ints in reverse order, so the stack can be used from the
+    /// bottom.
+    ///
+    /// The last numbers of the slot range are reserved for special fds. This is needed to discern
+    /// among regular connections and other signaling mechanisms.
     free_slots: ArrayList(u32),
     listener: Listener,
     timers: TimerHeap,
@@ -63,6 +73,26 @@ const Worker = struct {
 
     stop_efd: i32,
     signal_fd: i32,
+
+    const Slots = struct {
+        const Reserved = struct {
+            const stop_efd = std.math.maxInt(u32);
+            const signal_fd = std.math.maxInt(u32) - 1;
+            const listener = std.math.maxInt(u32) - 2;
+        };
+
+        fn initFreeStack(stack: *ArrayList(u32), allocator: Allocator, length: usize) !void {
+            const buf = try allocator.alloc(u32, length);
+            for (0..buf.len) |i| {
+                buf[i] = @intCast(buf.len - 1 - i);
+            }
+            stack.* = .fromOwnedSlice(buf);
+        }
+
+        fn stackPop(stack: *ArrayList(u32)) error{OutOfSlots}!u32 {
+            return stack.pop() orelse error.OutOfSlots;
+        }
+    };
 
     const TimerHeap = struct {
         data: ArrayList(Timer),
@@ -297,10 +327,7 @@ const Worker = struct {
         self.connections = try allocator.alloc(Connection, max_fd);
         errdefer allocator.free(self.connections);
 
-        {
-            const buf = try allocator.alloc(u32, max_fd);
-            self.free_slots = .fromOwnedSlice(buf);
-        }
+        try Slots.initFreeStack(&self.free_slots, allocator, max_fd);
         errdefer self.free_slots.deinit(allocator);
 
         self.timer_mappings[0] = try allocator.alloc(u32, max_fd);
@@ -411,12 +438,10 @@ const Worker = struct {
 
             if (fd == self.stop_efd or fd == self.signal_fd) {
                 return .done;
-            }
-
-            if (fd == self.listener.sock_fd) {
+            } else if (fd == self.listener.sock_fd) {
                 self.accept() catch |err| switch (err) {
                     error.WouldBlock => log.info("accept would block after poll in", .{}),
-                    error.ConnLimit => log.warn("connection limit reached for worker", .{}),
+                    error.OutOfSlots => log.warn("connection limit reached for worker", .{}),
                     else => |e| log.err("accept connection: {t}", .{e}),
                 };
             } else {
@@ -429,14 +454,12 @@ const Worker = struct {
     }
 
     const AcceptError = error{
-        ConnLimit,
+        OutOfSlots,
     } || Listener.AcceptError;
 
     fn accept(self: *Worker) AcceptError!void {
-        const free_slot = self.free_slots.getLastOrNull() orelse return error.ConnLimit;
-
-        self.free_slots.items.len -= 1;
-        errdefer self.free_slots.items.len += 1;
+        const free_slot = try Slots.stackPop(&self.free_slots);
+        errdefer self.free_slots.appendAssumeCapacity(free_slot);
 
         const new_conn_fd = try self.listener.accept();
         self.connections[free_slot].init(new_conn_fd);
@@ -444,6 +467,8 @@ const Worker = struct {
             .conn_idx = free_slot,
             .timestamp = .addDuration(.now(self.io, .awake), self.server.idle_timeout),
         });
+        errdefer self.timers.remove(free_slot);
+        try self.epollAdd(new_conn_fd, linux.EPOLL.IN);
     }
 
     fn epollAdd(self: *Worker, fd: i32, events: u32) error{SystemResources}!void {
@@ -1480,6 +1505,37 @@ test "serve and stop" {
     t.join();
 }
 
+test "serve connect and stop" {
+    const io = testing.io;
+    var state: Testing.ServeState = .{};
+    var s: Self = undefined;
+
+    try Testing.initServer(&s, 1);
+    defer s.close();
+
+    try s.bind("127.0.0.1:0");
+
+    const ip: net.IpAddress = blk: {
+        var local_addr = try s.localAddr() orelse return error.TestUnexpectedResult;
+
+        break :blk switch (local_addr) {
+            .ipv6 => return error.TestUnexpectedResult,
+            .ipv4 => |*in| net.IpAddress{ .ip4 = .{
+                .bytes = @bitCast(in.addr),
+                .port = std.mem.toNative(u16, in.port, .big),
+            } },
+        };
+    };
+
+    var t = try Testing.spawnServe(io, &s, &state);
+    errdefer Testing.serveJoin(io, &s, &state, &t);
+
+    var stream = try ip.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+
+    Testing.serveJoin(io, &s, &state, &t);
+}
+
 const Testing = struct {
     const ServeState = struct {
         done_event: Io.Event = .unset,
@@ -1490,7 +1546,7 @@ const Testing = struct {
         const t = try Thread.spawn(.{}, Testing.serveFunc, .{ s, state });
         errdefer {
             s.stop();
-    t.join();
+            t.join();
         }
 
         try io.sleep(.fromMilliseconds(100), .awake);
@@ -1516,11 +1572,11 @@ const Testing = struct {
     fn serveFunc(s: *Self, state: *ServeState) void {
         state.result = s.serve();
         state.done_event.set(testing.io);
-}
+    }
 
     fn initServer(s: *Self, n_workers: usize) !void {
-    const allocator = testing.allocator;
-    const io = testing.io;
+        const allocator = testing.allocator;
+        const io = testing.io;
 
         try s.init(allocator, io, .{ .n_workers = n_workers });
     }
