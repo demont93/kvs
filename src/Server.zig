@@ -328,7 +328,7 @@ const Worker = struct {
         self.listener.close();
     }
 
-    fn bind(self: *Worker, addr: linux.sockaddr) !void {
+    fn bind(self: *Worker, addr: *const linux.sockaddr.in) !void {
         try self.listener.bind(addr);
     }
 
@@ -534,11 +534,11 @@ const Listener = struct {
         OutOfMemory,
     };
 
-    fn bind(self: *Listener, addr: linux.sockaddr) BindError!void {
+    fn bind(self: *Listener, addr: *const linux.sockaddr.in) BindError!void {
         const bind_rc = linux.bind(
             self.sock_fd,
-            &addr,
-            @sizeOf(@TypeOf(addr)),
+            @ptrCast(addr),
+            @sizeOf(@TypeOf(addr.*)),
         );
         switch (linux.errno(bind_rc)) {
             .SUCCESS => {},
@@ -626,15 +626,24 @@ const Listener = struct {
         InvalidAddress,
     };
 
-    fn localAddr(self: Listener, addr: *linux.sockaddr) AddrError!void {
-        var len: u32 = @sizeOf(@TypeOf(addr.*));
-        const rc = linux.getsockname(self.sock_fd, addr, &len);
+    fn localAddr(self: Listener) AddrError!Addr {
+        var laddr: linux.sockaddr.storage = undefined;
+        var len: u32 = @sizeOf(@TypeOf(laddr));
+        const rc = linux.getsockname(self.sock_fd, @ptrCast(&laddr), &len);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             .FAULT, .INVAL => return AddrError.InvalidAddress,
             .NOBUFS => return AddrError.OutOfMemory,
             else => |e| syscall.errnoBug("getsockname", e),
         }
+
+        const addr: Addr = switch (laddr.family) {
+            linux.AF.INET => .{ .ipv4 = @as(*linux.sockaddr.in, @ptrCast(&laddr)).* },
+            linux.AF.INET6 => .{ .ipv6 = @as(*linux.sockaddr.in6, @ptrCast(&laddr)).* },
+            else => unreachable,
+        };
+
+        return addr;
     }
 };
 
@@ -1283,6 +1292,28 @@ pub fn close(self: *Self) void {
     self.allocator.free(self.worker_threads);
 }
 
+const Addr = union(enum) {
+    ipv4: linux.sockaddr.in,
+    ipv6: linux.sockaddr.in6,
+};
+
+pub fn localAddr(self: *Self) !?Addr {
+    if (self.workers.len == 0) {
+        return null;
+    }
+
+    const addr = try self.workers[0].listener.localAddr();
+    const port = switch (addr) {
+        .ipv4 => |v| v.port,
+        .ipv6 => |v| v.port,
+    };
+    if (port == 0) {
+        return null;
+    }
+
+    return addr;
+}
+
 fn signalFd(oldmask: *linux.sigset_t) error{SystemResources}!i32 {
     var mask = linux.sigemptyset();
     linux.sigaddset(&mask, .TERM);
@@ -1309,16 +1340,15 @@ pub fn bind(self: *Self, addr: []const u8) Listener.BindError!void {
         return;
     }
 
-    const addrin: linux.sockaddr = @bitCast(syscall.parseAddr(addr) orelse
-        return Listener.BindError.InvalidAddress);
+    const addrin: linux.sockaddr.in = syscall.parseAddr(addr) orelse
+        return Listener.BindError.InvalidAddress;
 
-    try self.workers[0].bind(@bitCast(addrin));
+    try self.workers[0].bind(@ptrCast(&addrin));
 
-    var local_addr: linux.sockaddr.in = undefined;
-    try self.workers[0].listener.localAddr(@ptrCast(&local_addr));
+    const local_addr = try self.workers[0].listener.localAddr();
 
     for (self.workers[1..]) |*w| {
-        try w.bind(@bitCast(local_addr));
+        try w.bind(@ptrCast(&local_addr.ipv4));
     }
 }
 
@@ -1409,17 +1439,15 @@ test "server starts and closes without bind" {
 
 test "binding to port 0 reuses same port for all workers" {
     var s: Self = undefined;
-    try initTestServer(&s);
+    try Testing.initServer(&s, 2);
     defer s.close();
 
     try s.bind("127.0.0.1:0");
 
-    var first_addr: linux.sockaddr.in = undefined;
-    var other_addr: linux.sockaddr.in = undefined;
+    const first_addr = (try s.workers[0].listener.localAddr()).ipv4;
 
-    try s.workers[0].listener.localAddr(@ptrCast(&first_addr));
     for (s.workers[1..]) |*w| {
-        try w.listener.localAddr(@ptrCast(&other_addr));
+        const other_addr = (try w.listener.localAddr()).ipv4;
         try testing.expectEqualDeep(first_addr, other_addr);
     }
 }
@@ -1428,53 +1456,101 @@ test "serve and stop" {
     const io = testing.io;
 
     var s: Self = undefined;
-    try initTestServer(&s);
+    try Testing.initServer(&s, 2);
     defer s.close();
 
     try s.bind("127.0.0.1:0");
 
-    var done: Io.Event = .unset;
-    var result: anyerror!void = undefined;
-    var t = try Thread.spawn(.{}, testServe, .{ &s, &result, &done });
+    var state: Testing.ServeState = .{};
+    var t = try Thread.spawn(.{}, Testing.serveFunc, .{ &s, &state });
 
     try io.sleep(.fromMilliseconds(100), .awake);
 
     s.stop();
 
-    const R = union(enum) {
-        done: error{Canceled}!void,
-        timeout: error{Canceled}!void,
-    };
-    const S = Io.Select(R);
+    const result: error{Canceled}!void = try Testing.withTimeout(
+        io,
+        Io.Event.wait,
+        .{ &state.done_event, io },
+        .fromMilliseconds(100),
+    ) catch debug.panic("timeout while stopping server", .{});
 
-    var buf: [2]R = undefined;
-    var sel: S = .init(io, &buf);
-
-    try sel.concurrent(.timeout, Io.sleep, .{ io, Io.Duration.fromSeconds(1), Io.Clock.awake });
-    try sel.concurrent(.done, Io.Event.wait, .{ &done, io });
-
-    const r = try sel.await();
-    sel.cancelDiscard();
-    switch (r) {
-        .done => {},
-        .timeout => debug.panic("server stop hanged", .{}),
-    }
+    result catch debug.panic("sleep canceled while stopping server", .{});
 
     t.join();
-    try result;
 }
 
-fn testServe(s: *Self, result: *anyerror!void, done_event: *Io.Event) void {
-    result.* = s.serve();
-    done_event.set(testing.io);
+const Testing = struct {
+    const ServeState = struct {
+        done_event: Io.Event = .unset,
+        result: anyerror!void = undefined,
+    };
+
+    fn spawnServe(io: Io, s: *Self, state: *ServeState) !Thread {
+        const t = try Thread.spawn(.{}, Testing.serveFunc, .{ s, state });
+        errdefer {
+            s.stop();
+    t.join();
+        }
+
+        try io.sleep(.fromMilliseconds(100), .awake);
+
+        return t;
+    }
+
+    fn serveJoin(io: Io, s: *Self, state: *ServeState, t: *Thread) void {
+        s.stop();
+
+        const result: error{Canceled}!void = Testing.withTimeout(
+            io,
+            Io.Event.wait,
+            .{ &state.done_event, io },
+            .fromMilliseconds(100),
+        ) catch debug.panic("timeout while stopping server", .{});
+
+        result catch debug.panic("sleep canceled while stopping server", .{});
+
+        t.join();
+    }
+
+    fn serveFunc(s: *Self, state: *ServeState) void {
+        state.result = s.serve();
+        state.done_event.set(testing.io);
 }
 
-fn initTestServer(s: *Self) !void {
+    fn initServer(s: *Self, n_workers: usize) !void {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    try s.init(allocator, io, .{ .n_workers = 2 });
-}
+        try s.init(allocator, io, .{ .n_workers = n_workers });
+    }
+
+    fn TimeoutFuncReturn(comptime func: anytype) type {
+        return @typeInfo(@TypeOf(func)).@"fn".return_type.?;
+    }
+
+    fn withTimeout(
+        io: Io,
+        comptime func: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+        timeout: Duration,
+    ) error{Timeout}!TimeoutFuncReturn(func) {
+        const T: type = TimeoutFuncReturn(func);
+        const Result = union(enum) {
+            io: T,
+            timeout: Io.Cancelable!void,
+        };
+        var results: [2]Result = undefined;
+        var sel: Io.Select(Result) = .init(io, &results);
+        defer sel.cancelDiscard();
+        sel.concurrent(.io, func, args) catch @panic("");
+        sel.concurrent(.timeout, Io.sleep, .{ sel.io, timeout, .awake }) catch @panic("");
+        return switch (sel.await() catch @panic("")) {
+            .io => |res| res,
+            .timeout => error.Timeout,
+        };
+    }
+};
 
 // test "bind to a connection and read happy" {
 //     var t: Tester = undefined;
