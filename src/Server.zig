@@ -80,7 +80,7 @@ const Worker = struct {
         /// These are reserved for control fds at the end of the int range.
         const n_reserved = 64;
 
-        const Reserved = struct {
+        const reserved = struct {
             const stop_efd = std.math.maxInt(u32);
             const signal_fd = std.math.maxInt(u32) - 1;
             const listener = std.math.maxInt(u32) - 2;
@@ -101,17 +101,21 @@ const Worker = struct {
 
     const TimerHeap = struct {
         data: ArrayList(Timer),
-        conn_heap_map: []u32,
-        heap_conn_map: []u32,
+        slot_heap_map: []u32,
+        heap_slot_map: []u32,
+
+        const tombstone = math.maxInt(u32);
 
         fn init(buf: []Timer, map_buf: *const [2][]u32) TimerHeap {
             assert(buf.len == map_buf[0].len);
             assert(buf.len == map_buf[1].len);
 
+            @memset(map_buf[1], tombstone);
+
             return .{
                 .data = .initBuffer(buf),
-                .conn_heap_map = map_buf[0],
-                .heap_conn_map = map_buf[1],
+                .slot_heap_map = map_buf[0],
+                .heap_slot_map = map_buf[1],
             };
         }
 
@@ -128,8 +132,8 @@ const Worker = struct {
 
             const heap_idx = self.data.items.len - 1;
 
-            self.conn_heap_map[timer.conn_idx] = @intCast(heap_idx);
-            self.heap_conn_map[heap_idx] = timer.conn_idx;
+            self.slot_heap_map[timer.slot] = @intCast(heap_idx);
+            self.heap_slot_map[heap_idx] = timer.slot;
             self.siftUp(@intCast(heap_idx));
         }
 
@@ -145,17 +149,17 @@ const Worker = struct {
 
             self.siftDown(0);
 
+            self.slot_heap_map[self.data.items.ptr[self.data.items.len].slot] = tombstone;
+
             return self.data.items.ptr[self.data.items.len];
         }
 
-        fn remove(self: *TimerHeap, conn_idx: u32) void {
-            if (conn_idx >= self.conn_heap_map.len) {
+        fn remove(self: *TimerHeap, slot: u32) void {
+            const idx = self.slot_heap_map[slot];
+
+            if (idx == tombstone) {
                 return;
             }
-
-            const idx = self.conn_heap_map[conn_idx];
-
-            assert(idx < self.data.items.len);
 
             if (self.data.items.len == 1 or idx == 0) {
                 _ = self.popMin();
@@ -167,6 +171,8 @@ const Worker = struct {
 
             self.siftUp(idx);
             self.siftDown(idx);
+
+            self.slot_heap_map[slot] = tombstone;
         }
 
         fn siftUp(self: *TimerHeap, idx: u32) void {
@@ -221,10 +227,10 @@ const Worker = struct {
             std.mem.swap(Timer, &self.data.items[a], &self.data.items[b]);
             std.mem.swap(
                 u32,
-                &self.conn_heap_map[self.heap_conn_map[a]],
-                &self.conn_heap_map[self.heap_conn_map[b]],
+                &self.slot_heap_map[self.heap_slot_map[a]],
+                &self.slot_heap_map[self.heap_slot_map[b]],
             );
-            std.mem.swap(u32, &self.heap_conn_map[a], &self.heap_conn_map[b]);
+            std.mem.swap(u32, &self.heap_slot_map[a], &self.heap_slot_map[b]);
         }
 
         test "add and popmin until empty" {
@@ -241,7 +247,7 @@ const Worker = struct {
 
             for (0..10) |i| {
                 h.add(.{
-                    .conn_idx = @intCast(i),
+                    .slot = @intCast(i),
                     .timestamp = Io.Timestamp.fromNanoseconds(@intCast(timestamps[i])),
                 });
             }
@@ -263,7 +269,7 @@ const Worker = struct {
 
             for (0..n) |i| {
                 h.add(.{
-                    .conn_idx = @intCast(i),
+                    .slot = @intCast(i),
                     .timestamp = Io.Timestamp.fromNanoseconds(@intCast(mapping[i])),
                 });
             }
@@ -277,31 +283,11 @@ const Worker = struct {
                 try testing.expectEqual(expected[i], @as(usize, @intCast(x.timestamp.nanoseconds)));
             }
         }
-
-        test "removing a non-existing within range connection is a no-op" {
-            const cap: usize = 5;
-            const prefill: usize = 5;
-            var buf: [cap]Timer = undefined;
-            var map1: [cap]u32 = undefined;
-            var map2: [cap]u32 = undefined;
-            var h: TimerHeap = .init(&buf, &.{ &map1, &map2 });
-
-            var mapping: [prefill]u32 = .{ 7, 6, 5, 9, 3 };
-
-            for (0..prefill) |i| {
-                h.add(.{
-                    .conn_idx = @intCast(i),
-                    .timestamp = Io.Timestamp.fromNanoseconds(@intCast(mapping[i])),
-                });
-            }
-
-            h.remove(prefill); // out of prefill bounds
-        }
     };
 
     const Timer = struct {
         timestamp: Io.Timestamp,
-        conn_idx: u32,
+        slot: u32,
     };
 
     fn init(
@@ -372,9 +358,27 @@ const Worker = struct {
         defer closeWarn(self.epoll_fd, "epoll fd");
 
         // Set initial epoll state.
-        try self.epollAdd(self.listener.sock_fd, linux.EPOLL.IN);
-        try self.epollAdd(self.stop_efd, linux.EPOLL.IN);
-        try self.epollAdd(self.signal_fd, linux.EPOLL.IN);
+        try epollCtl(
+            self.epoll_fd,
+            self.listener.sock_fd,
+            slots.reserved.listener,
+            linux.EPOLL.IN,
+            linux.EPOLL.CTL_ADD,
+        );
+        try epollCtl(
+            self.epoll_fd,
+            self.stop_efd,
+            slots.reserved.stop_efd,
+            linux.EPOLL.IN,
+            linux.EPOLL.CTL_ADD,
+        );
+        try epollCtl(
+            self.epoll_fd,
+            self.signal_fd,
+            slots.reserved.signal_fd,
+            linux.EPOLL.IN,
+            linux.EPOLL.CTL_ADD,
+        );
 
         // Main epoll loop
         while (true) {
@@ -400,7 +404,7 @@ const Worker = struct {
             if (n_evs != 0) {
                 const result = try self.processEvents(n_evs);
                 switch (result) {
-                    .done => {
+                    .stop => {
                         publishClosed(self.stop_efd);
                         return;
                     },
@@ -420,34 +424,138 @@ const Worker = struct {
                 break;
             }
 
-            const conn = &self.connections[last.conn_idx];
+            const conn = &self.connections[last.slot];
 
             conn.timeoutEvent();
-            self.removeConnection(last.conn_idx);
+            self.removeConnection(last.slot);
         }
     }
 
-    fn processEvents(self: *Worker, n_events: usize) !enum { done, @"continue" } {
+    fn processEvents(self: *Worker, n_events: usize) !enum { stop, @"continue" } {
         assert(n_events <= self.events.len);
 
         for (self.events[0..n_events]) |*ev| {
-            const fd = ev.data.fd;
+            const slot = ev.data.u32;
 
-            if (fd == self.stop_efd or fd == self.signal_fd) {
-                return .done;
-            } else if (fd == self.listener.sock_fd) {
-                self.accept() catch |err| switch (err) {
-                    error.WouldBlock => log.info("accept would block after poll in", .{}),
-                    error.OutOfSlots => log.warn("connection limit reached for worker", .{}),
-                    else => |e| log.err("accept connection: {t}", .{e}),
-                };
-            } else {
-                const fd_idx: usize = @intCast(ev.data.fd);
-                try self.connections[fd_idx].handlePollEvent(self.allocator, ev.*);
+            switch (slot) {
+                slots.reserved.signal_fd, slots.reserved.stop_efd => {
+                    return .stop;
+                },
+                slots.reserved.listener => {
+                    self.accept() catch |err| switch (err) {
+                        error.WouldBlock => log.info("accept would block after poll in", .{}),
+                        error.OutOfSlots => log.warn("connection limit reached for worker", .{}),
+                        else => |e| log.err("accept connection: {t}", .{e}),
+                    };
+                },
+                else => {
+                    const result = self.handleConnEvent(ev.*, slot) catch |err| switch (err) {
+                        error.ReadError => @panic("unimplemented"),
+                        error.ConnectionUnusable => @panic("unimplemented"),
+                    };
+
+                    switch (result) {
+                        .@"continue" => {},
+                        .closed => self.removeConnection(slot),
+                    }
+                },
             }
         }
 
         return .@"continue";
+    }
+
+    fn handleConnEvent(
+        self: *Worker,
+        event: linux.epoll_event,
+        slot: u32,
+    ) error{ ReadError, ConnectionUnusable }!enum { @"continue", closed } {
+        const conn: *Connection = &self.connections[slot];
+
+        transition: switch (conn.state) {
+            .idle => {
+                if (event.events & linux.EPOLL.IN == 0) {
+                    return .@"continue";
+                }
+
+                const result = try conn.readEvent(self.allocator);
+                self.timers.remove(slot);
+                switch (result) {
+                    .done => {
+                        self.timers.add(.{
+                            .slot = slot,
+                            .timestamp = .addDuration(
+                                .now(self.io, .awake),
+                                self.server.write_timeout,
+                            ),
+                        });
+                        conn.state = .writing;
+                        continue :transition conn.state;
+                    },
+                    .would_block => {
+                        self.timers.add(.{
+                            .slot = slot,
+                            .timestamp = .addDuration(
+                                .now(self.io, .awake),
+                                self.server.read_timeout,
+                            ),
+                        });
+                        return .@"continue";
+                    },
+                    .closed => {
+                        conn.state = .closed;
+                        continue :transition conn.state;
+                    },
+                }
+            },
+            .reading => {
+                if (event.events & linux.EPOLL.IN == 0) {
+                    return .@"continue";
+                }
+
+                const result = try conn.readEvent(self.allocator);
+                switch (result) {
+                    .done => {
+                        self.timers.remove(slot);
+                        self.timers.add(.{
+                            .slot = slot,
+                            .timestamp = .addDuration(
+                                .now(self.io, .awake),
+                                self.server.write_timeout,
+                            ),
+                        });
+                        conn.state = .writing;
+                        continue :transition conn.state;
+                    },
+                    .would_block => return .@"continue",
+                    .closed => unreachable,
+                }
+            },
+            .writing => {
+                if (event.events & linux.EPOLL.OUT == 0) {
+                    return .@"continue";
+                }
+
+                const result = try conn.writeEvent();
+                switch (result) {
+                    .done => {
+                        self.timers.remove(slot);
+                        self.timers.add(.{
+                            .slot = slot,
+                            .timestamp = .addDuration(
+                                .now(self.io, .awake),
+                                self.server.idle_timeout,
+                            ),
+                        });
+                        conn.state = .idle;
+                        continue :transition conn.state;
+                    },
+                    .would_block => return .@"continue",
+                    .closed => unreachable,
+                }
+            },
+            .closed => return .closed,
+        }
     }
 
     const AcceptError = error{
@@ -461,36 +569,32 @@ const Worker = struct {
         const new_conn_fd = try self.listener.accept();
         self.connections[free_slot].init(new_conn_fd);
         self.timers.add(.{
-            .conn_idx = free_slot,
+            .slot = free_slot,
             .timestamp = .addDuration(.now(self.io, .awake), self.server.idle_timeout),
         });
         errdefer self.timers.remove(free_slot);
-        try self.epollAdd(new_conn_fd, linux.EPOLL.IN);
+        try epollCtl(self.epoll_fd, new_conn_fd, free_slot, linux.EPOLL.IN, linux.EPOLL.CTL_ADD);
     }
 
-    fn epollAdd(self: *Worker, fd: i32, events: u32) error{SystemResources}!void {
-        var listener_event: linux.epoll_event = .{
+    fn epollCtl(epoll_fd: i32, fd: i32, slot: u32, events: u32, op: u32) error{SystemResources}!void {
+        var event: linux.epoll_event = .{
             .events = events,
-            .data = .{ .fd = fd },
+            .data = .{ .u32 = slot },
         };
-        switch (linux.errno(linux.epoll_ctl(
-            self.epoll_fd,
-            linux.EPOLL.CTL_ADD,
-            fd,
-            &listener_event,
-        ))) {
+        switch (linux.errno(linux.epoll_ctl(epoll_fd, op, fd, &event))) {
             .SUCCESS => {},
             .NOMEM, .NOSPC => |err| {
-                log.err("epoll_ctl_add: {t}", .{err});
+                log.err("epoll_ctl: op={} err={t}", .{ op, err });
                 return error.SystemResources;
             },
             else => |err| syscall.errnoBug("epoll_ctl_add: {t}", err),
         }
     }
 
-    fn removeConnection(self: *Worker, idx: u32) void {
-        self.timers.remove(idx);
-        self.free_slots.appendAssumeCapacity(idx);
+    fn removeConnection(self: *Worker, slot: u32) void {
+        self.timers.remove(slot);
+        self.free_slots.appendAssumeCapacity(slot);
+        self.connections[slot].close(self.allocator);
     }
 };
 
@@ -733,43 +837,41 @@ const Connection = struct {
         }
     }
 
-    fn handlePollEvent(
-        self: *Connection,
-        allocator: Allocator,
-        event: linux.epoll_event,
-    ) !void {
-        _ = event;
-        switch (self.state) {
-            .idle, .reading => {
-                const done = try self.readEvent(allocator);
-                if (done) {
-                    self.state = .writing;
-                } else {
-                    self.state = .reading;
-                }
-            },
-            .writing => {
-                try self.writeEvent();
-            },
-            .closed => {},
-        }
-    }
+    const ConnEventResult = enum {
+        done,
+        closed,
+        would_block,
+    };
 
-    fn readEvent(self: *Connection, allocator: Allocator) !bool {
+    fn readEvent(self: *Connection, allocator: Allocator) error{ ReadError, ConnectionUnusable }!ConnEventResult {
+        var first_read = true;
+
         while (!self.request_buffers.done()) {
             const iovs = self.request_buffers.writeRegion();
             const n_read = self.readv(iovs) catch |err| switch (err) {
-                error.WouldBlock => return false,
+                error.WouldBlock => return .would_block,
                 else => |e| return e,
             };
+
+            if (n_read == 0 and first_read and self.state == .idle) {
+                return .closed;
+            }
+            if (n_read == 0) {
+                log.err("read connection: fd=\"{}\" err=\"unexpected eof\"", .{self.sock_fd});
+                return error.ReadError;
+            }
+
             self.request_buffers.commit(allocator, n_read);
+
+            first_read = false;
         }
 
-        return true;
+        return .done;
     }
 
-    fn writeEvent(self: *Connection) !void {
+    fn writeEvent(self: *Connection) !ConnEventResult {
         _ = self;
+        @panic("unimplemented");
     }
 
     /// Shuts down the write side of the socket.
@@ -1319,12 +1421,12 @@ pub fn init(self: *Self, allocator: Allocator, io: Io, opts: ServerOpts) InitErr
     };
 
     if (worker_connections == 0) {
-        log.err("server init: worker connections must be > 0", .{});
+        log.warn("server init: worker connections must be > 0", .{});
         return error.ServerConfig;
     }
 
     if (worker_connections * n_workers + fd_overhead > fd_soft_limit) {
-        log.err(
+        log.warn(
             "server init: worker connections * workers + overhead go over the fd soft limit",
             .{},
         );
@@ -1525,7 +1627,7 @@ test "server starts and closes without bind" {
 
 test "binding to port 0 reuses same port for all workers" {
     var s: Self = undefined;
-    try Testing.initServer(&s, 2);
+    try tests.initServer(&s, 2);
     defer s.close();
 
     try s.bind("127.0.0.1:0");
@@ -1542,19 +1644,19 @@ test "serve and stop" {
     const io = testing.io;
 
     var s: Self = undefined;
-    try Testing.initServer(&s, 2);
+    try tests.initServer(&s, 2);
     defer s.close();
 
     try s.bind("127.0.0.1:0");
 
-    var state: Testing.ServeState = .{};
-    var t = try Thread.spawn(.{}, Testing.serveFunc, .{ &s, &state });
+    var state: tests.ServeState = .{};
+    var t = try Thread.spawn(.{}, tests.serveFunc, .{ &s, &state });
 
     try io.sleep(.fromMilliseconds(100), .awake);
 
     s.stop();
 
-    const result: error{Canceled}!void = try Testing.withTimeout(
+    const result: error{Canceled}!void = try tests.withTimeout(
         io,
         Io.Event.wait,
         .{ &state.done_event, io },
@@ -1568,10 +1670,10 @@ test "serve and stop" {
 
 test "serve connect and stop" {
     const io = testing.io;
-    var state: Testing.ServeState = .{};
+    var state: tests.ServeState = .{};
     var s: Self = undefined;
 
-    try Testing.initServer(&s, 1);
+    try tests.initServer(&s, 1);
     defer s.close();
 
     try s.bind("127.0.0.1:0");
@@ -1588,13 +1690,13 @@ test "serve connect and stop" {
         };
     };
 
-    var t = try Testing.spawnServe(io, &s, &state);
-    errdefer Testing.serveJoin(io, &s, &state, &t);
+    const t = try tests.spawnServe(io, &s, &state);
+    errdefer tests.serveJoin(io, &s, &state, t);
 
     var stream = try ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
-    Testing.serveJoin(io, &s, &state, &t);
+    tests.serveJoin(io, &s, &state, t);
 }
 
 test "max connections do not go over soft fd limit" {
@@ -1633,14 +1735,47 @@ test "max connections do not go over soft fd limit" {
     }
 }
 
-const Testing = struct {
+test "server for k concurrent connections handles k+1 non-concurrent connections" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var s: Self = undefined;
+    const n_worker_connections = 3;
+
+    try s.init(allocator, io, .{ .n_workers = 1, .worker_connections = n_worker_connections });
+    defer s.close();
+
+    try s.bind("127.0.0.1:0");
+
+    var serveState: tests.ServeState = .{};
+    const t = try tests.spawnServe(io, &s, &serveState);
+    defer tests.serveJoin(io, &s, &serveState, t);
+
+    const addr = try s.localAddr() orelse return error.TestUnexpectedResult;
+
+    const ip = net.IpAddress{ .ip4 = .{
+        .bytes = @bitCast(addr.ipv4.addr),
+        .port = std.mem.toNative(u16, addr.ipv4.port, .big),
+    } };
+
+    var r_buf: [256]u8 = undefined;
+    for (0..n_worker_connections + 1) |_| {
+        const stream = try ip.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+
+        try stream.shutdown(io, .send);
+        var r = stream.reader(io, &r_buf);
+        _ = try r.interface.discardRemaining();
+    }
+}
+
+const tests = struct {
     const ServeState = struct {
         done_event: Io.Event = .unset,
         result: anyerror!void = undefined,
     };
 
     fn spawnServe(io: Io, s: *Self, state: *ServeState) !Thread {
-        const t = try Thread.spawn(.{}, Testing.serveFunc, .{ s, state });
+        const t = try Thread.spawn(.{}, tests.serveFunc, .{ s, state });
         errdefer {
             s.stop();
             t.join();
@@ -1651,10 +1786,10 @@ const Testing = struct {
         return t;
     }
 
-    fn serveJoin(io: Io, s: *Self, state: *ServeState, t: *Thread) void {
+    fn serveJoin(io: Io, s: *Self, state: *ServeState, t: Thread) void {
         s.stop();
 
-        const result: error{Canceled}!void = Testing.withTimeout(
+        const result: error{Canceled}!void = tests.withTimeout(
             io,
             Io.Event.wait,
             .{ &state.done_event, io },
